@@ -8,7 +8,10 @@ import { MultiplayerRoomManager } from './server/roomManager.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+const PORT =
+  Number(process.env.APP_PORT) ||
+  Number(process.env.DEFAULT_APP_PORT) ||
+  3000;
 const isProd = process.env.NODE_ENV === 'production';
 
 async function bootstrap(): Promise<void> {
@@ -20,9 +23,16 @@ async function bootstrap(): Promise<void> {
     res.json({ ok: true, rooms: roomManager.getRoomCount() });
   });
 
-  const wss = new WebSocketServer({ server, path: '/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  const aliveSockets = new WeakMap<import('ws').WebSocket, boolean>();
+
   wss.on('connection', (ws) => {
+    aliveSockets.set(ws, true);
     roomManager.registerConnection(ws);
+
+    ws.on('pong', () => {
+      aliveSockets.set(ws, true);
+    });
 
     ws.on('message', (data) => {
       const raw = typeof data === 'string' ? data : data.toString('utf8');
@@ -38,17 +48,56 @@ async function bootstrap(): Promise<void> {
     });
   });
 
+  server.on('upgrade', (request, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (aliveSockets.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      aliveSockets.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        client.terminate();
+      }
+    }
+  }, 25_000);
+
   const TICK_MS = 50; // 20 Hz server simulation tick
-  setInterval(() => {
+  const tickInterval = setInterval(() => {
     roomManager.tick(TICK_MS / 1000);
   }, TICK_MS);
+
+  server.on('close', () => {
+    clearInterval(heartbeatInterval);
+    clearInterval(tickInterval);
+  });
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true' ? { server } : false,
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
