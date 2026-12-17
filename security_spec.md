@@ -11,6 +11,7 @@
    - **Either Host or Guest** may close an active peer doc (`status -> 'closed'`), and once `'closed'`, further updates are blocked.
    - **List scoping**: `/rooms/{roomId}/peers` `list` is strictly restricted to documents where `resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid`.
 6. **Strict Schema & Bounding**: All strings have explicit `.size()` caps, IDs match `^[a-zA-Z0-9_-]+$` (and room codes match `^[A-Z0-9]{4,8}$`), arrays are capped at `24` items, and shadow fields are blocked via `hasAll`/`hasOnly` on create and `affectedKeys().hasOnly(...)` on update.
+7. **Unidirectional Relay Channels (`toHost` / `toGuest`)**: When WebRTC P2P cannot traverse symmetric NAT, Guest transitions peer status to `'relay'` and writes only to `channels/toHost` (`senderUid == guestUid`), while Host writes only to `channels/toGuest` (`senderUid == hostUid`). Both channels validate parent room `'open'` and parent peer not `'closed'`, cap `events.size() <= 20` of native Maps, and deny `list` queries.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must All Be Denied)
 1. **Unauthenticated Room Create**: `auth = null`, creating `/rooms/ABC123`.

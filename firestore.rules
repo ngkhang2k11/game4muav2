@@ -37,6 +37,21 @@ service cloud.firestore {
         && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 1024));
     }
 
+    function isValidRelayEvents(listVal) {
+      return listVal is list
+        && listVal.size() <= 20
+        && (
+          listVal.size() == 0
+          || (
+            listVal[0] is map
+            && listVal[0].keys().size() <= 24
+            && listVal[0].type is string
+            && listVal[0].type.size() >= 1
+            && listVal[0].type.size() <= 48
+          )
+        );
+    }
+
     function isValidRoom(data, roomId) {
       return data.keys().hasAll([
           'roomCode',
@@ -94,12 +109,50 @@ service cloud.firestore {
         && isValidRoomCode(data.roomCode)
         && isValidId(data.guestUid)
         && isValidId(data.hostUid)
-        && data.status is string && data.status in ['offering', 'answered', 'closed']
+        && data.status is string && data.status in ['offering', 'answered', 'relay', 'closed']
         && data.offerSdp is string && data.offerSdp.size() >= 10 && data.offerSdp.size() <= 12000
         && data.answerSdp is string && data.answerSdp.size() <= 12000
         && isValidIceList(data.guestIce)
         && isValidIceList(data.hostIce)
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRelayChannel(data, roomId, peerId, channelId) {
+      return channelId in ['toHost', 'toGuest']
+        && data.keys().hasAll([
+          'roomCode',
+          'peerId',
+          'hostUid',
+          'guestUid',
+          'senderUid',
+          'seq',
+          'events',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'peerId',
+          'hostUid',
+          'guestUid',
+          'senderUid',
+          'seq',
+          'events',
+          'updatedAt'
+        ])
+        && isValidRoomCode(data.roomCode)
+        && data.roomCode == roomId
+        && isValidId(data.peerId)
+        && data.peerId == peerId
+        && isValidId(data.hostUid)
+        && isValidId(data.guestUid)
+        && isValidId(data.senderUid)
+        && (
+          (channelId == 'toHost' && data.senderUid == data.guestUid)
+          || (channelId == 'toGuest' && data.senderUid == data.hostUid)
+        )
+        && data.seq is int && data.seq >= 1
+        && isValidRelayEvents(data.events)
         && data.updatedAt is timestamp;
     }
 
@@ -187,9 +240,15 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['hostIce', 'updatedAt']))
             // Action 3: Guest appends ICE candidates while offering/answered
             || (existing().guestUid == request.auth.uid
+              && existing().status in ['offering', 'answered']
               && incoming().status == existing().status
               && incoming().diff(existing()).affectedKeys().hasOnly(['guestIce', 'updatedAt']))
-            // Action 4: Host or Guest closes signaling session
+            // Action 4: Guest activates Firestore relay fallback when P2P is blocked
+            || (existing().guestUid == request.auth.uid
+              && existing().status in ['offering', 'answered']
+              && incoming().status == 'relay'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            // Action 5: Host or Guest closes signaling/relay session
             || ((existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid)
               && incoming().status == 'closed'
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
@@ -199,6 +258,53 @@ service cloud.firestore {
           && isValidRoomCode(roomId)
           && isValidId(peerId)
           && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+
+        match /channels/{channelId} {
+          allow get: if isSignedIn()
+            && isValidRoomCode(roomId)
+            && isValidId(peerId)
+            && channelId in ['toHost', 'toGuest']
+            && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+
+          allow list: if false;
+
+          allow create: if isSignedIn()
+            && isValidRoomCode(roomId)
+            && isValidId(peerId)
+            && isValidRelayChannel(incoming(), roomId, peerId, channelId)
+            && incoming().senderUid == request.auth.uid
+            && incoming().updatedAt == request.time
+            && exists(/databases/$(database)/documents/rooms/$(roomId))
+            && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId))
+            && get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.status == 'relay'
+            && get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.hostUid == incoming().hostUid
+            && get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.guestUid == incoming().guestUid;
+
+          allow update: if isSignedIn()
+            && isValidRoomCode(roomId)
+            && isValidId(peerId)
+            && isValidRelayChannel(incoming(), roomId, peerId, channelId)
+            && existing().senderUid == request.auth.uid
+            && incoming().senderUid == existing().senderUid
+            && incoming().roomCode == existing().roomCode
+            && incoming().peerId == existing().peerId
+            && incoming().hostUid == existing().hostUid
+            && incoming().guestUid == existing().guestUid
+            && incoming().seq > existing().seq
+            && incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly(['seq', 'events', 'updatedAt'])
+            && exists(/databases/$(database)/documents/rooms/$(roomId))
+            && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId))
+            && get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.status == 'relay';
+
+          allow delete: if isSignedIn()
+            && isValidRoomCode(roomId)
+            && isValidId(peerId)
+            && channelId in ['toHost', 'toGuest']
+            && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+        }
       }
     }
   }

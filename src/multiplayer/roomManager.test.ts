@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { WebSocket } from 'ws';
 import { MultiplayerRoomManager } from '../../server/roomManager.ts';
+import { PLAYER_MAX_HP } from '../game/constants.ts';
 import type { ServerToClientMessage } from './types.ts';
 
 class MockSocket {
@@ -141,7 +142,7 @@ test('non-allied players can damage each other, allies deal zero damage, breakin
   assert.ok(p2AfterHit && p2AfterHit.type === 'player:damaged');
   assert.equal(p2AfterHit.targetId, p2Id);
   assert.equal(p2AfterHit.damage, 25);
-  assert.equal(p2AfterHit.hp, 75);
+  assert.equal(p2AfterHit.hp, PLAYER_MAX_HP - 25);
   assert.equal(p2AfterHit.isPvp, true);
   p1Ws.popAll();
 
@@ -203,7 +204,7 @@ test('non-allied players can damage each other, allies deal zero damage, breakin
   );
   const p2AfterBreak = p2Ws.popAll().find((m) => m.type === 'player:damaged');
   assert.ok(p2AfterBreak && p2AfterBreak.type === 'player:damaged');
-  assert.equal(p2AfterBreak.hp, 55);
+  assert.equal(p2AfterBreak.hp, PLAYER_MAX_HP - 45);
 });
 
 test('two players can fight the same monster simultaneously and share kill rewards', () => {

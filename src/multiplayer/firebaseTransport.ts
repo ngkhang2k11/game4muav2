@@ -24,6 +24,7 @@ import {
 import type {
   ClientToServerMessage,
   ServerToClientMessage,
+  SyncedMonsterState,
 } from './types';
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -32,6 +33,17 @@ const RTC_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 const MAX_ICE_CANDIDATES = 24;
+const P2P_HANDSHAKE_TIMEOUT_MS = 4500;
+const RELAY_JOIN_TIMEOUT_MS = 12_000;
+const MAX_RELAY_EVENTS_PER_BATCH = 20;
+const MAX_RELAY_CRITICAL_EVENTS = 19;
+const MAX_RELAY_MONSTERS_PER_SNAPSHOT = 65;
+const RELAY_CRITICAL_RETENTION_MS = 6500;
+const HOST_RELAY_SNAPSHOT_INTERVAL_MS = 320;
+const HOST_RELAY_CRITICAL_INTERVAL_MS = 90;
+const GUEST_RELAY_SYNC_INTERVAL_MS = 260;
+const GUEST_RELAY_CRITICAL_INTERVAL_MS = 80;
+const FALLBACK_OFFER_SDP = 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
 
 function generateRoomCode(): string {
   let code = '';
@@ -90,6 +102,168 @@ function parseCandidate(raw: unknown): RTCIceCandidateInit | null {
   }
 }
 
+type RelayWireEvent = Record<string, unknown> & {
+  type: string;
+  eid: number;
+};
+
+interface PendingRelayEventItem {
+  eid: number;
+  wire: RelayWireEvent;
+  sentAt: number | null;
+  sticky?: boolean;
+}
+
+function stripUndefined(value: unknown): unknown {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const arr: unknown[] = [];
+    for (let i = 0; i < value.length; i++) {
+      const cleaned = stripUndefined(value[i]);
+      if (cleaned !== undefined) {
+        arr.push(cleaned);
+      }
+    }
+    return arr;
+  }
+  const source = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (v === undefined) continue;
+    const cleaned = stripUndefined(v);
+    if (cleaned !== undefined) {
+      out[k] = cleaned;
+    }
+  }
+  return out;
+}
+
+function encodeRelayEvent(
+  msg: ClientToServerMessage | ServerToClientMessage,
+  eid: number
+): RelayWireEvent {
+  const base = stripUndefined(msg) as Record<string, unknown>;
+  if ('alliances' in base && Array.isArray(base.alliances)) {
+    base.alliances = base.alliances
+      .filter((pair): pair is [string, string] => Array.isArray(pair) && pair.length >= 2)
+      .map((pair) => ({ a: String(pair[0]), b: String(pair[1]) }));
+  }
+  base.eid = eid;
+  return base as RelayWireEvent;
+}
+
+function decodeRelayEvent<T extends ClientToServerMessage | ServerToClientMessage>(
+  raw: unknown
+): { eid: number; msg: T } | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const source = raw as Record<string, unknown>;
+  if (
+    typeof source.type !== 'string' ||
+    source.type.length === 0 ||
+    typeof source.eid !== 'number' ||
+    !Number.isFinite(source.eid)
+  ) {
+    return null;
+  }
+  const copy: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(source)) {
+    if (k === 'eid') continue;
+    copy[k] = v;
+  }
+  if ('alliances' in copy && Array.isArray(copy.alliances)) {
+    const tuples: [string, string][] = [];
+    for (const item of copy.alliances) {
+      if (Array.isArray(item) && item.length >= 2) {
+        tuples.push([String(item[0]), String(item[1])]);
+      } else if (item && typeof item === 'object') {
+        const pairObj = item as Record<string, unknown>;
+        if (typeof pairObj.a === 'string' && typeof pairObj.b === 'string') {
+          tuples.push([pairObj.a, pairObj.b]);
+        }
+      }
+    }
+    copy.alliances = tuples;
+  }
+  return { eid: source.eid, msg: copy as T };
+}
+
+function computeSnapshotSignature(
+  msg: Extract<ServerToClientMessage, { type: 'world:snapshot' }>
+): string {
+  const playerPart = msg.players
+    .map(
+      (p) =>
+        `${p.id}:${Math.round(p.x)}:${Math.round(p.y)}:${p.facing}:${p.isMoving ? 1 : 0}:${p.hp}:${p.shieldHp}:${p.dead ? 1 : 0}`
+    )
+    .join(',');
+  const monsterPart = msg.monsters
+    .map(
+      (m) =>
+        `${m.id}:${Math.round(m.x)}:${Math.round(m.y)}:${m.hp}:${m.aiState}:${m.dead ? 1 : 0}`
+    )
+    .join(',');
+  return `${msg.worldId}|${playerPart}|${monsterPart}`;
+}
+
+function computePlayerSyncSignature(
+  msg: Extract<ClientToServerMessage, { type: 'player:sync' }>
+): string {
+  return `${msg.worldId}|${Math.round(msg.x)}|${Math.round(msg.y)}|${msg.facing}|${msg.isMoving ? 1 : 0}|${msg.level}|${Math.round(msg.maxHp)}|${Math.round(msg.shieldHp)}|${msg.kills}|${Math.round(msg.attackDamage)}|${Math.round(msg.defensePct)}`;
+}
+
+function trimMonstersForGuest(
+  monsters: SyncedMonsterState[],
+  guestX: number,
+  guestY: number,
+  hasGuestPos: boolean
+): SyncedMonsterState[] {
+  if (monsters.length <= MAX_RELAY_MONSTERS_PER_SNAPSHOT) {
+    return monsters;
+  }
+  if (!hasGuestPos) {
+    return monsters.slice(0, MAX_RELAY_MONSTERS_PER_SNAPSHOT);
+  }
+  return monsters
+    .slice()
+    .sort(
+      (a, b) =>
+        Math.hypot(a.x - guestX, a.y - guestY) -
+        Math.hypot(b.x - guestX, b.y - guestY)
+    )
+    .slice(0, MAX_RELAY_MONSTERS_PER_SNAPSHOT);
+}
+
+function buildRelayBatch(
+  recentEvents: PendingRelayEventItem[],
+  latestTailWire: RelayWireEvent | null
+): RelayWireEvent[] {
+  const now = Date.now();
+  const kept: PendingRelayEventItem[] = [];
+  for (let i = 0; i < recentEvents.length; i++) {
+    const item = recentEvents[i];
+    if (
+      item.sentAt === null ||
+      item.sticky ||
+      now - item.sentAt <= RELAY_CRITICAL_RETENTION_MS
+    ) {
+      kept.push(item);
+    }
+  }
+  while (kept.length > MAX_RELAY_CRITICAL_EVENTS) {
+    const nonStickyIdx = kept.findIndex((item) => !item.sticky);
+    kept.splice(nonStickyIdx >= 0 ? nonStickyIdx : 0, 1);
+  }
+  recentEvents.length = 0;
+  recentEvents.push(...kept);
+
+  const batch: RelayWireEvent[] = kept.map((item) => item.wire);
+  if (latestTailWire && batch.length < MAX_RELAY_EVENTS_PER_BATCH) {
+    batch.push(latestTailWire);
+  }
+  return batch.slice(0, MAX_RELAY_EVENTS_PER_BATCH);
+}
+
 export interface FirebaseRtcCallbacks {
   onMessage: (msg: ServerToClientMessage) => void;
   onClose: () => void;
@@ -103,6 +277,32 @@ interface HostPeerEntry {
   appliedGuestIceCount: number;
   hostIce: string[];
   answered: boolean;
+  switchedToRelay: boolean;
+}
+
+interface HostRelayPeerEntry {
+  peerId: string;
+  roomCode: string;
+  hostUid: string;
+  guestUid: string;
+  socket: RoomSocket;
+  toHostUnsub: Unsubscribe | null;
+  lastProcessedGuestEid: number;
+  lastGuestX: number;
+  lastGuestY: number;
+  hasGuestPos: boolean;
+  nextEid: number;
+  seq: number;
+  channelCreated: boolean;
+  recentEvents: PendingRelayEventItem[];
+  pendingSnapshot: Extract<ServerToClientMessage, { type: 'world:snapshot' }> | null;
+  lastFlushedSnapshotSig: string | null;
+  dirtyCritical: boolean;
+  dirtySnapshot: boolean;
+  flushTimer: number | null;
+  flushing: boolean;
+  flushAgain: boolean;
+  closed: boolean;
 }
 
 export class FirebaseRtcSession {
@@ -117,13 +317,38 @@ export class FirebaseRtcSession {
   private hostTickId: number | null = null;
   private hostPeersUnsub: Unsubscribe | null = null;
   private readonly hostPeers = new Map<string, HostPeerEntry>();
+  private readonly hostRelayPeers = new Map<string, HostRelayPeerEntry>();
 
   // Guest state
   private guestPc: RTCPeerConnection | null = null;
   private guestChannel: RTCDataChannel | null = null;
   private guestPeerUnsub: Unsubscribe | null = null;
   private guestPeerId: string | null = null;
+  private guestHostUid: string | null = null;
+  private guestUid: string | null = null;
   private guestPendingQueue: ClientToServerMessage[] = [];
+  private guestHandshakeTimer: number | null = null;
+
+  // Guest Firestore relay fallback state
+  private guestRelayActive = false;
+  private guestRelaySwitching = false;
+  private guestToGuestUnsub: Unsubscribe | null = null;
+  private guestRelayJoinTimer: number | null = null;
+  private guestRelayLastHostEid = 0;
+  private guestRelayNextEid = 0;
+  private guestRelaySeq = 0;
+  private guestRelayChannelCreated = false;
+  private guestRelayRecentEvents: PendingRelayEventItem[] = [];
+  private guestRelayPendingSync: Extract<
+    ClientToServerMessage,
+    { type: 'player:sync' }
+  > | null = null;
+  private guestRelayLastFlushedSyncSig: string | null = null;
+  private guestRelayDirtyCritical = false;
+  private guestRelayDirtySync = false;
+  private guestRelayFlushTimer: number | null = null;
+  private guestRelayFlushing = false;
+  private guestRelayFlushAgain = false;
 
   constructor(callbacks: FirebaseRtcCallbacks) {
     this.callbacks = callbacks;
@@ -136,7 +361,8 @@ export class FirebaseRtcSession {
     }
     if (this.role === 'guest') {
       return (
-        this.guestChannel !== null && this.guestChannel.readyState === 'open'
+        this.guestRelayActive ||
+        (this.guestChannel !== null && this.guestChannel.readyState === 'open')
       );
     }
     return false;
@@ -170,6 +396,10 @@ export class FirebaseRtcSession {
     }
 
     if (this.role === 'guest') {
+      if (this.guestRelayActive) {
+        this.enqueueGuestRelayMessage(msg);
+        return;
+      }
       if (this.guestChannel && this.guestChannel.readyState === 'open') {
         this.guestChannel.send(JSON.stringify(msg));
       } else {
@@ -203,10 +433,11 @@ export class FirebaseRtcSession {
           break;
         }
       } catch (err) {
-        // On permission error or missing doc, verify properly
         const message = err instanceof Error ? err.message : String(err);
-        if (message.includes('permission') || message.includes('Missing or insufficient')) {
-          // Existing room belongs to another host or non-readable; try another code
+        if (
+          message.includes('permission') ||
+          message.includes('Missing or insufficient')
+        ) {
           continue;
         }
         handleFirestoreError(err, OperationType.GET, checkPath);
@@ -287,20 +518,56 @@ export class FirebaseRtcSession {
       peersQuery,
       (snapshot) => {
         if (this.closed) return;
+        const activePeerIds = new Set<string>();
         for (const docSnap of snapshot.docs) {
           const peerId = docSnap.id;
+          activePeerIds.add(peerId);
           const data = docSnap.data();
+
           if (data.status === 'closed') {
             this.cleanupHostPeer(peerId);
+            this.cleanupHostRelayPeer(peerId);
             continue;
           }
-          if (!this.hostPeers.has(peerId) && data.status === 'offering') {
+
+          if (data.status === 'relay') {
+            const existingRtc = this.hostPeers.get(peerId);
+            if (existingRtc) {
+              existingRtc.switchedToRelay = true;
+              this.cleanupHostPeer(peerId);
+            }
+            if (!this.hostRelayPeers.has(peerId)) {
+              const guestUid =
+                typeof data.guestUid === 'string' ? data.guestUid : '';
+              if (guestUid) {
+                this.activateHostRelayForPeer(
+                  chosenCode,
+                  peerId,
+                  user.uid,
+                  guestUid
+                );
+              }
+            }
+            continue;
+          }
+
+          if (
+            !this.hostPeers.has(peerId) &&
+            !this.hostRelayPeers.has(peerId) &&
+            data.status === 'offering'
+          ) {
             void this.acceptIncomingPeer(chosenCode, peerId, data);
           } else {
             const existing = this.hostPeers.get(peerId);
             if (existing && Array.isArray(data.guestIce)) {
               void this.applyExtraGuestIce(existing, data.guestIce);
             }
+          }
+        }
+
+        for (const relayPeerId of Array.from(this.hostRelayPeers.keys())) {
+          if (!activePeerIds.has(relayPeerId)) {
+            this.cleanupHostRelayPeer(relayPeerId);
           }
         }
       },
@@ -328,6 +595,7 @@ export class FirebaseRtcSession {
       appliedGuestIceCount: 0,
       hostIce: [],
       answered: false,
+      switchedToRelay: false,
     };
     this.hostPeers.set(peerId, entry);
 
@@ -350,17 +618,17 @@ export class FirebaseRtcSession {
       entry.socket = peerSocket;
 
       channel.onopen = () => {
-        if (this.closed || !this.roomManager) return;
+        if (this.closed || entry.switchedToRelay || !this.roomManager) return;
         this.roomManager.registerConnection(peerSocket);
       };
 
       channel.onmessage = (msgEvent) => {
-        if (this.closed || !this.roomManager) return;
+        if (this.closed || entry.switchedToRelay || !this.roomManager) return;
         this.roomManager.handleMessage(peerSocket, String(msgEvent.data));
       };
 
       channel.onclose = () => {
-        if (this.roomManager && entry.socket) {
+        if (!entry.switchedToRelay && this.roomManager && entry.socket) {
           this.roomManager.handleDisconnect(entry.socket);
         }
         this.cleanupHostPeer(peerId);
@@ -368,13 +636,17 @@ export class FirebaseRtcSession {
     };
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate || entry.hostIce.length >= MAX_ICE_CANDIDATES) {
+      if (
+        !event.candidate ||
+        entry.switchedToRelay ||
+        entry.hostIce.length >= MAX_ICE_CANDIDATES
+      ) {
         return;
       }
       const serialized = serializeCandidate(event.candidate);
       if (!serialized) return;
       entry.hostIce.push(serialized);
-      if (entry.answered && !this.closed) {
+      if (entry.answered && !entry.switchedToRelay && !this.closed) {
         void updateDoc(peerRef, {
           hostIce: entry.hostIce.slice(0, MAX_ICE_CANDIDATES),
           updatedAt: serverTimestamp(),
@@ -385,6 +657,7 @@ export class FirebaseRtcSession {
     };
 
     pc.onconnectionstatechange = () => {
+      if (entry.switchedToRelay) return;
       if (
         pc.connectionState === 'failed' ||
         pc.connectionState === 'closed'
@@ -405,10 +678,13 @@ export class FirebaseRtcSession {
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
 
-      // Gather initial ICE candidates briefly so the single answer write usually suffices
       await this.waitForIceBatch(pc, 750);
 
-      if (this.closed) {
+      if (
+        this.closed ||
+        entry.switchedToRelay ||
+        this.hostRelayPeers.has(peerId)
+      ) {
         this.cleanupHostPeer(peerId);
         return;
       }
@@ -428,9 +704,323 @@ export class FirebaseRtcSession {
       });
     } catch (err) {
       this.cleanupHostPeer(peerId);
-      if (!this.closed) {
-        handleFirestoreError(err, OperationType.UPDATE, peerPath);
+      if (this.closed || entry.switchedToRelay || this.hostRelayPeers.has(peerId)) {
+        return;
       }
+      // Check if guest concurrently transitioned to relay/closed while host was answering
+      try {
+        const latest = await getDoc(peerRef);
+        const latestStatus = latest.exists() ? latest.data()?.status : 'closed';
+        if (latestStatus === 'relay' || latestStatus === 'closed') {
+          return;
+        }
+      } catch {
+        // Fall through to structured error handler below
+      }
+      handleFirestoreError(err, OperationType.UPDATE, peerPath);
+    }
+  }
+
+  private activateHostRelayForPeer(
+    roomCode: string,
+    peerId: string,
+    hostUid: string,
+    guestUid: string
+  ): void {
+    if (this.closed || !this.roomManager || this.hostRelayPeers.has(peerId)) {
+      return;
+    }
+
+    const relayPeer: HostRelayPeerEntry = {
+      peerId,
+      roomCode,
+      hostUid,
+      guestUid,
+      socket: null as unknown as RoomSocket,
+      toHostUnsub: null,
+      lastProcessedGuestEid: 0,
+      lastGuestX: 0,
+      lastGuestY: 0,
+      hasGuestPos: false,
+      nextEid: 0,
+      seq: 0,
+      channelCreated: false,
+      recentEvents: [],
+      pendingSnapshot: null,
+      lastFlushedSnapshotSig: null,
+      dirtyCritical: false,
+      dirtySnapshot: false,
+      flushTimer: null,
+      flushing: false,
+      flushAgain: false,
+      closed: false,
+    };
+
+    const relaySocket: RoomSocket = {
+      get readyState() {
+        return relayPeer.closed ? 3 : 1;
+      },
+      OPEN: 1,
+      send: (raw: string) => {
+        if (this.closed || relayPeer.closed) return;
+        let msg: ServerToClientMessage;
+        try {
+          msg = JSON.parse(raw) as ServerToClientMessage;
+        } catch {
+          return;
+        }
+        this.enqueueHostRelayMessage(relayPeer, msg);
+      },
+    };
+    relayPeer.socket = relaySocket;
+
+    this.hostRelayPeers.set(peerId, relayPeer);
+    this.roomManager.registerConnection(relaySocket);
+
+    const toHostPath = `rooms/${roomCode}/peers/${peerId}/channels/toHost`;
+    const toHostRef = doc(db, 'rooms', roomCode, 'peers', peerId, 'channels', 'toHost');
+
+    relayPeer.toHostUnsub = onSnapshot(
+      toHostRef,
+      (snap) => {
+        if (this.closed || relayPeer.closed || !snap.exists() || !this.roomManager) {
+          return;
+        }
+        const data = snap.data();
+        if (!Array.isArray(data.events)) return;
+
+        for (let i = 0; i < data.events.length; i++) {
+          const decoded = decodeRelayEvent<ClientToServerMessage>(data.events[i]);
+          if (!decoded || decoded.eid <= relayPeer.lastProcessedGuestEid) {
+            continue;
+          }
+          relayPeer.lastProcessedGuestEid = decoded.eid;
+          if (decoded.msg.type === 'player:sync') {
+            if (
+              Number.isFinite(decoded.msg.x) &&
+              Number.isFinite(decoded.msg.y)
+            ) {
+              relayPeer.lastGuestX = decoded.msg.x;
+              relayPeer.lastGuestY = decoded.msg.y;
+              relayPeer.hasGuestPos = true;
+            }
+          }
+          this.roomManager.handleMessage(relaySocket, JSON.stringify(decoded.msg));
+        }
+      },
+      (error) => {
+        if (!this.closed && !relayPeer.closed) {
+          handleFirestoreError(error, OperationType.GET, toHostPath);
+        }
+      }
+    );
+  }
+
+  private enqueueHostRelayMessage(
+    peer: HostRelayPeerEntry,
+    msg: ServerToClientMessage
+  ): void {
+    if (this.closed || peer.closed) return;
+
+    if (msg.type === 'world:snapshot') {
+      const trimmedMonsters = trimMonstersForGuest(
+        msg.monsters,
+        peer.lastGuestX,
+        peer.lastGuestY,
+        peer.hasGuestPos
+      );
+      const compacted: Extract<ServerToClientMessage, { type: 'world:snapshot' }> = {
+        type: 'world:snapshot',
+        worldId: msg.worldId,
+        players: msg.players,
+        monsters: trimmedMonsters,
+      };
+      const sig = computeSnapshotSignature(compacted);
+      if (sig === peer.lastFlushedSnapshotSig) {
+        return;
+      }
+      peer.pendingSnapshot = compacted;
+      peer.dirtySnapshot = true;
+      this.scheduleHostRelayFlush(peer, HOST_RELAY_SNAPSHOT_INTERVAL_MS);
+      return;
+    }
+
+    let outboundMsg: ServerToClientMessage = msg;
+    if (msg.type === 'room:joined') {
+      const trimmedMonsters = trimMonstersForGuest(
+        msg.monsters,
+        peer.lastGuestX,
+        peer.lastGuestY,
+        peer.hasGuestPos
+      );
+      outboundMsg = {
+        ...msg,
+        monsters: trimmedMonsters,
+      };
+      const joinedPlayerId = msg.playerId;
+      const me = msg.players.find((p) => p.id === joinedPlayerId);
+      if (me) {
+        peer.lastGuestX = me.x;
+        peer.lastGuestY = me.y;
+        peer.hasGuestPos = true;
+      }
+    }
+
+    const eid = ++peer.nextEid;
+    const wire = encodeRelayEvent(outboundMsg, eid);
+    peer.recentEvents.push({
+      eid,
+      wire,
+      sentAt: null,
+      sticky: msg.type === 'room:joined',
+    });
+    peer.dirtyCritical = true;
+    this.scheduleHostRelayFlush(peer, HOST_RELAY_CRITICAL_INTERVAL_MS);
+  }
+
+  private scheduleHostRelayFlush(peer: HostRelayPeerEntry, delayMs: number): void {
+    if (this.closed || peer.closed) return;
+    if (peer.flushTimer !== null) {
+      if (delayMs > HOST_RELAY_CRITICAL_INTERVAL_MS) {
+        return;
+      }
+      window.clearTimeout(peer.flushTimer);
+      peer.flushTimer = null;
+    }
+    peer.flushTimer = window.setTimeout(() => {
+      peer.flushTimer = null;
+      void this.flushHostRelayPeer(peer);
+    }, delayMs);
+  }
+
+  private async flushHostRelayPeer(peer: HostRelayPeerEntry): Promise<void> {
+    if (this.closed || peer.closed) return;
+    if (peer.flushing) {
+      peer.flushAgain = true;
+      return;
+    }
+    const hasSnapshotToSend = peer.dirtySnapshot && peer.pendingSnapshot !== null;
+    if (!peer.dirtyCritical && !hasSnapshotToSend) {
+      return;
+    }
+
+    peer.flushing = true;
+    peer.flushAgain = false;
+
+    let snapWire: RelayWireEvent | null = null;
+    let flushedSnapSig: string | null = null;
+    if (hasSnapshotToSend && peer.pendingSnapshot) {
+      const snapEid = ++peer.nextEid;
+      snapWire = encodeRelayEvent(peer.pendingSnapshot, snapEid);
+      flushedSnapSig = computeSnapshotSignature(peer.pendingSnapshot);
+    }
+
+    const batch = buildRelayBatch(peer.recentEvents, snapWire);
+    const now = Date.now();
+    for (let i = 0; i < peer.recentEvents.length; i++) {
+      if (peer.recentEvents[i].sentAt === null) {
+        peer.recentEvents[i].sentAt = now;
+      }
+    }
+    if (flushedSnapSig !== null) {
+      peer.lastFlushedSnapshotSig = flushedSnapSig;
+    }
+    peer.dirtyCritical = false;
+    peer.dirtySnapshot = false;
+
+    const toGuestPath = `rooms/${peer.roomCode}/peers/${peer.peerId}/channels/toGuest`;
+    const toGuestRef = doc(
+      db,
+      'rooms',
+      peer.roomCode,
+      'peers',
+      peer.peerId,
+      'channels',
+      'toGuest'
+    );
+
+    try {
+      if (batch.length > 0) {
+        if (!peer.channelCreated) {
+          const nextSeq = 1;
+          await setDoc(toGuestRef, {
+            roomCode: peer.roomCode,
+            peerId: peer.peerId,
+            hostUid: peer.hostUid,
+            guestUid: peer.guestUid,
+            senderUid: peer.hostUid,
+            seq: nextSeq,
+            events: batch,
+            updatedAt: serverTimestamp(),
+          });
+          peer.seq = nextSeq;
+          peer.channelCreated = true;
+        } else {
+          const nextSeq = peer.seq + 1;
+          await updateDoc(toGuestRef, {
+            seq: nextSeq,
+            events: batch,
+            updatedAt: serverTimestamp(),
+          });
+          peer.seq = nextSeq;
+        }
+      }
+    } catch (err) {
+      if (!this.closed && !peer.closed) {
+        // Check if peer or room closed concurrently while write was in flight
+        try {
+          const peerSnap = await getDoc(
+            doc(db, 'rooms', peer.roomCode, 'peers', peer.peerId)
+          );
+          const peerStatus = peerSnap.exists() ? peerSnap.data()?.status : 'closed';
+          if (peerStatus !== 'relay') {
+            this.cleanupHostRelayPeer(peer.peerId);
+            return;
+          }
+        } catch {
+          // Fall through to structured error handler
+        }
+        handleFirestoreError(
+          err,
+          peer.channelCreated ? OperationType.UPDATE : OperationType.CREATE,
+          toGuestPath
+        );
+      }
+    } finally {
+      peer.flushing = false;
+      if (
+        !this.closed &&
+        !peer.closed &&
+        (peer.flushAgain ||
+          peer.dirtyCritical ||
+          (peer.dirtySnapshot && peer.pendingSnapshot !== null))
+      ) {
+        this.scheduleHostRelayFlush(
+          peer,
+          peer.dirtyCritical
+            ? HOST_RELAY_CRITICAL_INTERVAL_MS
+            : HOST_RELAY_SNAPSHOT_INTERVAL_MS
+        );
+      }
+    }
+  }
+
+  private cleanupHostRelayPeer(peerId: string): void {
+    const peer = this.hostRelayPeers.get(peerId);
+    if (!peer) return;
+    peer.closed = true;
+    this.hostRelayPeers.delete(peerId);
+
+    if (peer.flushTimer !== null) {
+      window.clearTimeout(peer.flushTimer);
+      peer.flushTimer = null;
+    }
+    if (peer.toHostUnsub) {
+      peer.toHostUnsub();
+      peer.toHostUnsub = null;
+    }
+    if (this.roomManager) {
+      this.roomManager.handleDisconnect(peer.socket);
     }
   }
 
@@ -516,6 +1106,8 @@ export class FirebaseRtcSession {
 
     this.role = 'guest';
     this.roomCode = roomCode;
+    this.guestHostUid = hostUid;
+    this.guestUid = user.uid;
     this.guestPendingQueue = [msg];
 
     const peerId = generatePeerId();
@@ -523,81 +1115,128 @@ export class FirebaseRtcSession {
     const peerRef = doc(db, 'rooms', roomCode, 'peers', peerId);
     const peerPath = `rooms/${roomCode}/peers/${peerId}`;
 
-    const pc = new RTCPeerConnection({ iceServers: RTC_ICE_SERVERS });
-    this.guestPc = pc;
-
-    const channel = pc.createDataChannel('game', { ordered: true });
-    this.guestChannel = channel;
-
+    let offerSdp = FALLBACK_OFFER_SDP;
     const guestIce: string[] = [];
     let offerCreatedInFirestore = false;
     let appliedHostIceCount = 0;
     let remoteSet = false;
+    let webrtcFailedEarly = false;
 
-    const handshakeTimeout = window.setTimeout(() => {
-      if (!this.closed && channel.readyState !== 'open') {
-        this.callbacks.onMessage({
-          type: 'room:error',
-          message:
-            'Không thể thiết lập kết nối P2P tới chủ phòng. Vui lòng kiểm tra mã phòng và thử lại.',
-        });
-        this.close(true);
-      }
-    }, 15_000);
+    let pc: RTCPeerConnection | null = null;
+    let channel: RTCDataChannel | null = null;
 
-    channel.onopen = () => {
-      window.clearTimeout(handshakeTimeout);
-      if (this.closed) return;
-      while (this.guestPendingQueue.length > 0) {
-        const next = this.guestPendingQueue.shift()!;
-        channel.send(JSON.stringify(next));
+    const triggerRelayFallback = () => {
+      if (this.closed || this.guestRelayActive || this.guestRelaySwitching) {
+        return;
       }
-    };
-
-    channel.onmessage = (event) => {
-      if (this.closed) return;
-      try {
-        const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
-        this.callbacks.onMessage(parsed);
-      } catch {
-        // Ignore malformed payload
+      if (channel && channel.readyState === 'open') {
+        return;
       }
-    };
-
-    channel.onclose = () => {
-      window.clearTimeout(handshakeTimeout);
-      if (!this.closed) {
-        this.close(false);
-        this.callbacks.onClose();
-      }
-    };
-
-    pc.onicecandidate = (event) => {
-      if (!event.candidate || guestIce.length >= MAX_ICE_CANDIDATES) return;
-      const serialized = serializeCandidate(event.candidate);
-      if (!serialized) return;
-      guestIce.push(serialized);
-      if (offerCreatedInFirestore && !this.closed) {
-        void updateDoc(peerRef, {
-          guestIce: guestIce.slice(0, MAX_ICE_CANDIDATES),
-          updatedAt: serverTimestamp(),
-        }).catch(() => {
-          // Best-effort late ICE trickle
-        });
-      }
+      void this.switchGuestToRelay();
     };
 
     try {
+      pc = new RTCPeerConnection({ iceServers: RTC_ICE_SERVERS });
+      this.guestPc = pc;
+
+      channel = pc.createDataChannel('game', { ordered: true });
+      this.guestChannel = channel;
+
+      channel.onopen = () => {
+        if (this.guestHandshakeTimer !== null) {
+          window.clearTimeout(this.guestHandshakeTimer);
+          this.guestHandshakeTimer = null;
+        }
+        if (this.closed || this.guestRelayActive || this.guestRelaySwitching) {
+          return;
+        }
+        while (this.guestPendingQueue.length > 0) {
+          const next = this.guestPendingQueue.shift()!;
+          channel?.send(JSON.stringify(next));
+        }
+      };
+
+      channel.onmessage = (event) => {
+        if (this.closed || this.guestRelayActive) return;
+        try {
+          const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
+          this.callbacks.onMessage(parsed);
+        } catch {
+          // Ignore malformed payload
+        }
+      };
+
+      channel.onclose = () => {
+        if (this.guestHandshakeTimer !== null) {
+          window.clearTimeout(this.guestHandshakeTimer);
+          this.guestHandshakeTimer = null;
+        }
+        if (this.guestRelayActive || this.guestRelaySwitching || this.closed) {
+          return;
+        }
+        this.close(false);
+        this.callbacks.onClose();
+      };
+
+      pc.onicecandidate = (event) => {
+        if (
+          !event.candidate ||
+          this.guestRelayActive ||
+          this.guestRelaySwitching ||
+          guestIce.length >= MAX_ICE_CANDIDATES
+        ) {
+          return;
+        }
+        const serialized = serializeCandidate(event.candidate);
+        if (!serialized) return;
+        guestIce.push(serialized);
+        if (offerCreatedInFirestore && !this.closed) {
+          void updateDoc(peerRef, {
+            guestIce: guestIce.slice(0, MAX_ICE_CANDIDATES),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {
+            // Best-effort late ICE trickle
+          });
+        }
+      };
+
+      pc.oniceconnectionstatechange = () => {
+        if (
+          pc &&
+          (pc.iceConnectionState === 'failed' ||
+            pc.iceConnectionState === 'disconnected')
+        ) {
+          if (pc.iceConnectionState === 'failed') {
+            triggerRelayFallback();
+          }
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc && pc.connectionState === 'failed') {
+          triggerRelayFallback();
+        }
+      };
+
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
       await this.waitForIceBatch(pc, 750);
 
       if (this.closed) {
-        window.clearTimeout(handshakeTimeout);
         return;
       }
 
-      const offerSdp = (pc.localDescription?.sdp ?? '').slice(0, 12000);
+      const candidateSdp = (pc.localDescription?.sdp ?? '').slice(0, 12000);
+      if (candidateSdp.length >= 10) {
+        offerSdp = candidateSdp;
+      } else {
+        webrtcFailedEarly = true;
+      }
+    } catch {
+      webrtcFailedEarly = true;
+    }
+
+    try {
       await setDoc(peerRef, {
         roomCode,
         guestUid: user.uid,
@@ -612,12 +1251,13 @@ export class FirebaseRtcSession {
       });
       offerCreatedInFirestore = true;
     } catch (err) {
-      window.clearTimeout(handshakeTimeout);
       if (!this.closed) {
         handleFirestoreError(err, OperationType.CREATE, peerPath);
       }
       return;
     }
+
+    if (this.closed) return;
 
     this.guestPeerUnsub = onSnapshot(
       peerRef,
@@ -625,9 +1265,20 @@ export class FirebaseRtcSession {
         if (this.closed || !snap.exists()) return;
         const data = snap.data();
         if (data.status === 'closed') {
-          window.clearTimeout(handshakeTimeout);
+          if (this.guestHandshakeTimer !== null) {
+            window.clearTimeout(this.guestHandshakeTimer);
+            this.guestHandshakeTimer = null;
+          }
           this.close(false);
           this.callbacks.onClose();
+          return;
+        }
+        if (
+          this.guestRelayActive ||
+          this.guestRelaySwitching ||
+          data.status === 'relay' ||
+          !pc
+        ) {
           return;
         }
         if (
@@ -643,6 +1294,7 @@ export class FirebaseRtcSession {
               sdp: data.answerSdp,
             });
           } catch {
+            triggerRelayFallback();
             return;
           }
         }
@@ -665,12 +1317,331 @@ export class FirebaseRtcSession {
         }
       },
       (error) => {
-        window.clearTimeout(handshakeTimeout);
+        if (this.guestHandshakeTimer !== null) {
+          window.clearTimeout(this.guestHandshakeTimer);
+          this.guestHandshakeTimer = null;
+        }
         if (!this.closed) {
           handleFirestoreError(error, OperationType.GET, peerPath);
         }
       }
     );
+
+    if (webrtcFailedEarly) {
+      triggerRelayFallback();
+      return;
+    }
+
+    if (channel && channel.readyState === 'open') {
+      return;
+    }
+
+    this.guestHandshakeTimer = window.setTimeout(() => {
+      this.guestHandshakeTimer = null;
+      triggerRelayFallback();
+    }, P2P_HANDSHAKE_TIMEOUT_MS);
+  }
+
+  private async switchGuestToRelay(): Promise<void> {
+    if (
+      this.closed ||
+      this.guestRelayActive ||
+      this.guestRelaySwitching ||
+      !this.roomCode ||
+      !this.guestPeerId ||
+      !this.guestHostUid ||
+      !this.guestUid
+    ) {
+      return;
+    }
+
+    this.guestRelaySwitching = true;
+    if (this.guestHandshakeTimer !== null) {
+      window.clearTimeout(this.guestHandshakeTimer);
+      this.guestHandshakeTimer = null;
+    }
+
+    // Tear down WebRTC resources silently before enabling relay
+    const prevChannel = this.guestChannel;
+    const prevPc = this.guestPc;
+    this.guestChannel = null;
+    this.guestPc = null;
+    if (prevChannel) {
+      prevChannel.onopen = null;
+      prevChannel.onmessage = null;
+      prevChannel.onclose = null;
+      try {
+        prevChannel.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+    if (prevPc) {
+      prevPc.onicecandidate = null;
+      prevPc.oniceconnectionstatechange = null;
+      prevPc.onconnectionstatechange = null;
+      try {
+        prevPc.close();
+      } catch {
+        // Ignore close error
+      }
+    }
+
+    const roomCode = this.roomCode;
+    const peerId = this.guestPeerId;
+    const peerPath = `rooms/${roomCode}/peers/${peerId}`;
+    const peerRef = doc(db, 'rooms', roomCode, 'peers', peerId);
+
+    try {
+      await updateDoc(peerRef, {
+        status: 'relay',
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      this.guestRelaySwitching = false;
+      if (!this.closed) {
+        handleFirestoreError(err, OperationType.UPDATE, peerPath);
+      }
+      return;
+    }
+
+    if (this.closed) {
+      this.guestRelaySwitching = false;
+      return;
+    }
+
+    this.guestRelayActive = true;
+    this.guestRelaySwitching = false;
+
+    const toGuestPath = `rooms/${roomCode}/peers/${peerId}/channels/toGuest`;
+    const toGuestRef = doc(
+      db,
+      'rooms',
+      roomCode,
+      'peers',
+      peerId,
+      'channels',
+      'toGuest'
+    );
+
+    this.guestRelayJoinTimer = window.setTimeout(() => {
+      this.guestRelayJoinTimer = null;
+      if (!this.closed && this.guestRelayLastHostEid === 0) {
+        this.callbacks.onMessage({
+          type: 'room:error',
+          message:
+            'Chủ phòng không phản hồi. Vui lòng kiểm tra lại mã phòng hoặc nhờ chủ phòng tạo phòng mới.',
+        });
+        this.close(true);
+      }
+    }, RELAY_JOIN_TIMEOUT_MS);
+
+    this.guestToGuestUnsub = onSnapshot(
+      toGuestRef,
+      (snap) => {
+        if (this.closed || !snap.exists()) return;
+        const data = snap.data();
+        if (!Array.isArray(data.events)) return;
+
+        for (let i = 0; i < data.events.length; i++) {
+          const decoded = decodeRelayEvent<ServerToClientMessage>(data.events[i]);
+          if (!decoded || decoded.eid <= this.guestRelayLastHostEid) {
+            continue;
+          }
+          this.guestRelayLastHostEid = decoded.eid;
+          if (this.guestRelayJoinTimer !== null) {
+            window.clearTimeout(this.guestRelayJoinTimer);
+            this.guestRelayJoinTimer = null;
+          }
+          if (decoded.msg.type === 'room:joined') {
+            for (const item of this.guestRelayRecentEvents) {
+              if (item.wire.type === 'room:join') {
+                item.sticky = false;
+              }
+            }
+          }
+          this.callbacks.onMessage(decoded.msg);
+        }
+      },
+      (error) => {
+        if (this.guestRelayJoinTimer !== null) {
+          window.clearTimeout(this.guestRelayJoinTimer);
+          this.guestRelayJoinTimer = null;
+        }
+        if (!this.closed) {
+          handleFirestoreError(error, OperationType.GET, toGuestPath);
+        }
+      }
+    );
+
+    while (this.guestPendingQueue.length > 0) {
+      const next = this.guestPendingQueue.shift()!;
+      this.enqueueGuestRelayMessage(next);
+    }
+    void this.flushGuestRelay();
+  }
+
+  private enqueueGuestRelayMessage(msg: ClientToServerMessage): void {
+    if (this.closed || !this.guestRelayActive) return;
+
+    if (msg.type === 'player:sync') {
+      const sig = computePlayerSyncSignature(msg);
+      if (sig === this.guestRelayLastFlushedSyncSig) {
+        return;
+      }
+      this.guestRelayPendingSync = msg;
+      this.guestRelayDirtySync = true;
+      this.scheduleGuestRelayFlush(GUEST_RELAY_SYNC_INTERVAL_MS);
+      return;
+    }
+
+    const eid = ++this.guestRelayNextEid;
+    const wire = encodeRelayEvent(msg, eid);
+    this.guestRelayRecentEvents.push({
+      eid,
+      wire,
+      sentAt: null,
+      sticky: msg.type === 'room:join',
+    });
+    this.guestRelayDirtyCritical = true;
+    this.scheduleGuestRelayFlush(GUEST_RELAY_CRITICAL_INTERVAL_MS);
+  }
+
+  private scheduleGuestRelayFlush(delayMs: number): void {
+    if (this.closed || !this.guestRelayActive) return;
+    if (this.guestRelayFlushTimer !== null) {
+      if (delayMs > GUEST_RELAY_CRITICAL_INTERVAL_MS) {
+        return;
+      }
+      window.clearTimeout(this.guestRelayFlushTimer);
+      this.guestRelayFlushTimer = null;
+    }
+    this.guestRelayFlushTimer = window.setTimeout(() => {
+      this.guestRelayFlushTimer = null;
+      void this.flushGuestRelay();
+    }, delayMs);
+  }
+
+  private async flushGuestRelay(): Promise<void> {
+    if (
+      this.closed ||
+      !this.guestRelayActive ||
+      !this.roomCode ||
+      !this.guestPeerId ||
+      !this.guestHostUid ||
+      !this.guestUid
+    ) {
+      return;
+    }
+    if (this.guestRelayFlushing) {
+      this.guestRelayFlushAgain = true;
+      return;
+    }
+
+    const hasSyncToSend =
+      this.guestRelayDirtySync && this.guestRelayPendingSync !== null;
+    if (!this.guestRelayDirtyCritical && !hasSyncToSend) {
+      return;
+    }
+
+    this.guestRelayFlushing = true;
+    this.guestRelayFlushAgain = false;
+
+    let syncWire: RelayWireEvent | null = null;
+    let flushedSyncSig: string | null = null;
+    if (hasSyncToSend && this.guestRelayPendingSync) {
+      const syncEid = ++this.guestRelayNextEid;
+      syncWire = encodeRelayEvent(this.guestRelayPendingSync, syncEid);
+      flushedSyncSig = computePlayerSyncSignature(this.guestRelayPendingSync);
+    }
+
+    const batch = buildRelayBatch(this.guestRelayRecentEvents, syncWire);
+    const now = Date.now();
+    for (let i = 0; i < this.guestRelayRecentEvents.length; i++) {
+      if (this.guestRelayRecentEvents[i].sentAt === null) {
+        this.guestRelayRecentEvents[i].sentAt = now;
+      }
+    }
+    if (flushedSyncSig !== null) {
+      this.guestRelayLastFlushedSyncSig = flushedSyncSig;
+    }
+    this.guestRelayDirtyCritical = false;
+    this.guestRelayDirtySync = false;
+
+    const toHostPath = `rooms/${this.roomCode}/peers/${this.guestPeerId}/channels/toHost`;
+    const toHostRef = doc(
+      db,
+      'rooms',
+      this.roomCode,
+      'peers',
+      this.guestPeerId,
+      'channels',
+      'toHost'
+    );
+
+    try {
+      if (batch.length > 0) {
+        if (!this.guestRelayChannelCreated) {
+          const nextSeq = 1;
+          await setDoc(toHostRef, {
+            roomCode: this.roomCode,
+            peerId: this.guestPeerId,
+            hostUid: this.guestHostUid,
+            guestUid: this.guestUid,
+            senderUid: this.guestUid,
+            seq: nextSeq,
+            events: batch,
+            updatedAt: serverTimestamp(),
+          });
+          this.guestRelaySeq = nextSeq;
+          this.guestRelayChannelCreated = true;
+        } else {
+          const nextSeq = this.guestRelaySeq + 1;
+          await updateDoc(toHostRef, {
+            seq: nextSeq,
+            events: batch,
+            updatedAt: serverTimestamp(),
+          });
+          this.guestRelaySeq = nextSeq;
+        }
+      }
+    } catch (err) {
+      if (!this.closed) {
+        try {
+          const roomSnap = await getDoc(doc(db, 'rooms', this.roomCode));
+          const roomStatus = roomSnap.exists() ? roomSnap.data()?.status : 'closed';
+          if (roomStatus !== 'open') {
+            this.close(false);
+            this.callbacks.onClose();
+            return;
+          }
+        } catch {
+          // Fall through to structured error handler
+        }
+        handleFirestoreError(
+          err,
+          this.guestRelayChannelCreated
+            ? OperationType.UPDATE
+            : OperationType.CREATE,
+          toHostPath
+        );
+      }
+    } finally {
+      this.guestRelayFlushing = false;
+      if (
+        !this.closed &&
+        this.guestRelayActive &&
+        (this.guestRelayFlushAgain ||
+          this.guestRelayDirtyCritical ||
+          (this.guestRelayDirtySync && this.guestRelayPendingSync !== null))
+      ) {
+        this.scheduleGuestRelayFlush(
+          this.guestRelayDirtyCritical
+            ? GUEST_RELAY_CRITICAL_INTERVAL_MS
+            : GUEST_RELAY_SYNC_INTERVAL_MS
+        );
+      }
+    }
   }
 
   private waitForIceBatch(
@@ -715,6 +1686,23 @@ export class FirebaseRtcSession {
     if (this.closed) return;
     this.closed = true;
     this.guestPendingQueue.length = 0;
+    this.guestRelayRecentEvents.length = 0;
+    this.guestRelayPendingSync = null;
+
+    if (this.guestHandshakeTimer !== null) {
+      window.clearTimeout(this.guestHandshakeTimer);
+      this.guestHandshakeTimer = null;
+    }
+
+    if (this.guestRelayJoinTimer !== null) {
+      window.clearTimeout(this.guestRelayJoinTimer);
+      this.guestRelayJoinTimer = null;
+    }
+
+    if (this.guestRelayFlushTimer !== null) {
+      window.clearTimeout(this.guestRelayFlushTimer);
+      this.guestRelayFlushTimer = null;
+    }
 
     if (this.hostTickId !== null) {
       window.clearInterval(this.hostTickId);
@@ -731,6 +1719,11 @@ export class FirebaseRtcSession {
       this.guestPeerUnsub = null;
     }
 
+    if (this.guestToGuestUnsub) {
+      this.guestToGuestUnsub();
+      this.guestToGuestUnsub = null;
+    }
+
     if (this.role === 'host') {
       if (this.roomManager && this.hostLoopSocket) {
         this.roomManager.handleDisconnect(this.hostLoopSocket);
@@ -738,19 +1731,32 @@ export class FirebaseRtcSession {
       for (const peerId of Array.from(this.hostPeers.keys())) {
         this.cleanupHostPeer(peerId);
       }
+      for (const peerId of Array.from(this.hostRelayPeers.keys())) {
+        this.cleanupHostRelayPeer(peerId);
+      }
       if (this.roomCode) {
         void this.closeRoomDoc(this.roomCode);
       }
     } else if (this.role === 'guest') {
-      try {
-        this.guestChannel?.close();
-      } catch {
-        // Ignore close error
+      if (this.guestChannel) {
+        this.guestChannel.onopen = null;
+        this.guestChannel.onmessage = null;
+        this.guestChannel.onclose = null;
+        try {
+          this.guestChannel.close();
+        } catch {
+          // Ignore close error
+        }
       }
-      try {
-        this.guestPc?.close();
-      } catch {
-        // Ignore close error
+      if (this.guestPc) {
+        this.guestPc.onicecandidate = null;
+        this.guestPc.oniceconnectionstatechange = null;
+        this.guestPc.onconnectionstatechange = null;
+        try {
+          this.guestPc.close();
+        } catch {
+          // Ignore close error
+        }
       }
       if (this.roomCode && this.guestPeerId) {
         void updateDoc(doc(db, 'rooms', this.roomCode, 'peers', this.guestPeerId), {
@@ -766,6 +1772,8 @@ export class FirebaseRtcSession {
     this.hostLoopSocket = null;
     this.guestChannel = null;
     this.guestPc = null;
+    this.guestRelayActive = false;
+    this.guestRelaySwitching = false;
 
     if (!manual) {
       this.callbacks.onError('Mất kết nối tới phòng.');

@@ -9,8 +9,9 @@ import {
   executePlayerNormalAttack,
   facingToAngle,
 } from './combat';
-import { CHUNK_PX, TILE_SIZE, WORLD_ORDER } from './constants';
+import { CHUNK_PX, PLAYER_MAX_HP, TILE_SIZE, WORLD_ORDER } from './constants';
 import { getVisibleTileRange, queryVisibleProps } from './culling';
+import { resolveSkillSlotFromKeyboardEvent } from './input';
 import { normalizeVector } from './math';
 import {
   MINIMAP_WINDOW_COLS,
@@ -324,13 +325,13 @@ test('player basic attack hits monster, awards power points on kill, and invulne
   // Player damage + invulnerability frames check
   const damagedFirst = damagePlayer(player, 12, player.x + 20, player.y, null, fx);
   assert.equal(damagedFirst, true);
-  assert.equal(player.hp, 88);
+  assert.equal(player.hp, PLAYER_MAX_HP - 12);
   assert.ok(player.invulnTimer > 0.5);
 
   // Immediate follow-up hit within i-frame window must deal 0 damage
   const damagedSecond = damagePlayer(player, 12, player.x + 20, player.y, null, fx);
   assert.equal(damagedSecond, false);
-  assert.equal(player.hp, 88);
+  assert.equal(player.hp, PLAYER_MAX_HP - 12);
 
   // After i-frames expire via updatePlayer, player can take damage again
   for (let i = 0; i < 30; i++) {
@@ -339,7 +340,7 @@ test('player basic attack hits monster, awards power points on kill, and invulne
   assert.equal(player.invulnTimer, 0);
   const damagedAfterExpiry = damagePlayer(player, 12, player.x + 20, player.y, null, fx);
   assert.equal(damagedAfterExpiry, true);
-  assert.equal(player.hp, 76);
+  assert.equal(player.hp, PLAYER_MAX_HP - 24);
 });
 
 test('camera follow, frustum culling, and scrolling minimap stay accurate', () => {
@@ -906,7 +907,34 @@ test('player gender selection defaults to male, supports female, and persists sa
   assert.equal(sanitized?.gender, undefined);
 });
 
+test('high-level players have enough HP and defense to survive multiple Final Boss hits', () => {
+  const overlordDamage = MONSTER_TIERS.overlord.damage;
+  const overlordShockwaveDamage = Math.round(overlordDamage * 1.35);
 
+  const lv35Player = createPlayer({ x: 0, y: 0 });
+  lv35Player.level = 35;
+  syncPlayerEvolutionStats(lv35Player, true);
+  assert.ok(lv35Player.maxHp >= 9000, `Expected Lv 35 maxHp >= 9000, got ${lv35Player.maxHp}`);
+  damagePlayer(lv35Player, overlordShockwaveDamage, 100, 0, null, null);
+  assert.ok(lv35Player.hp > 0, 'Lv 35 player must survive Final Boss shockwave hit');
 
+  const lv50Player = createPlayer({ x: 0, y: 0 });
+  lv50Player.level = 50;
+  syncPlayerEvolutionStats(lv50Player, true);
+  assert.ok(lv50Player.maxHp >= 16000, `Expected Lv 50 maxHp >= 16000, got ${lv50Player.maxHp}`);
+  for (let hit = 0; hit < 4; hit++) {
+    lv50Player.invulnTimer = 0;
+    damagePlayer(lv50Player, overlordDamage, 100, 0, null, null);
+  }
+  assert.ok(lv50Player.hp > 0, 'Lv 50 player must survive at least 4 direct Final Boss strikes');
+});
 
-
+test('skill slot hotkey resolver handles Digit1-6, Numpad1-6, and IME key/keyCode fallbacks', () => {
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Digit1', key: '1' }), 0);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Digit6', key: '6' }), 5);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Numpad2', key: '2' }), 1);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: '', key: '3', keyCode: 229 }), 2);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Unidentified', key: 'Process', keyCode: 52 }), 3);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Unidentified', key: 'Process', keyCode: 101 }), 4);
+  assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'KeyW', key: 'w' }), null);
+});

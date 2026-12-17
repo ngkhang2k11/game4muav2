@@ -2,7 +2,7 @@
   "entities": {
     "Room": {
       "title": "Room",
-      "description": "Multiplayer room directory entry used to discover a room by code and coordinate WebRTC signaling with the room host.",
+      "description": "Multiplayer room directory entry used to discover a room by code and coordinate WebRTC signaling or Firestore relay with the room host.",
       "type": "object",
       "properties": {
         "roomCode": {
@@ -58,7 +58,7 @@
     },
     "RoomPeer": {
       "title": "RoomPeer",
-      "description": "WebRTC signaling handshake document between a guest player and the room host.",
+      "description": "WebRTC signaling handshake and relay state document between a guest player and the room host.",
       "type": "object",
       "properties": {
         "roomCode": {
@@ -84,8 +84,8 @@
         },
         "status": {
           "type": "string",
-          "enum": ["offering", "answered", "closed"],
-          "description": "Signaling handshake lifecycle state."
+          "enum": ["offering", "answered", "relay", "closed"],
+          "description": "Connection lifecycle state for P2P handshake or Firestore relay fallback."
         },
         "offerSdp": {
           "type": "string",
@@ -130,6 +130,71 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "RelayChannel": {
+      "title": "RelayChannel",
+      "description": "Unidirectional Firestore relay mailbox (toHost or toGuest) used automatically when direct WebRTC P2P is blocked by symmetric NAT or firewall.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Parent room code."
+        },
+        "peerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent peer document ID."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the room host."
+        },
+        "guestUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the guest."
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the sole authorized writer for this channel (guestUid for toHost, hostUid for toGuest)."
+        },
+        "seq": {
+          "type": "integer",
+          "description": "Monotonically increasing batch sequence number."
+        },
+        "events": {
+          "type": "array",
+          "description": "Bounded list (max 20) of native event maps relayed between host and guest."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last relayed batch."
+        }
+      },
+      "required": [
+        "roomCode",
+        "peerId",
+        "hostUid",
+        "guestUid",
+        "senderUid",
+        "seq",
+        "events",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -139,7 +204,11 @@
     },
     "/rooms/{roomId}/peers/{peerId}": {
       "schema": { "$ref": "#/entities/RoomPeer" },
-      "description": "WebRTC SDP/ICE signaling documents for guests joining a room."
+      "description": "WebRTC SDP/ICE signaling and relay activation documents for guests joining a room."
+    },
+    "/rooms/{roomId}/peers/{peerId}/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/RelayChannel" },
+      "description": "Unidirectional relay channels (toHost and toGuest) for NAT/firewall fallback."
     }
   }
 }

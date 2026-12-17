@@ -60,11 +60,20 @@ export const SkillBar: FC<SkillBarProps> = ({
                   : `Ô ${keyLabel} trống`
               }
               disabled={!skill}
+              onPointerDown={(e) => {
+                if (!skill || e.button > 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.currentTarget.blur();
+                onCastSlot(slotIdx);
+              }}
               onClick={(e) => {
                 e.currentTarget.blur();
-                if (skill) onCastSlot(slotIdx);
+                if (e.detail === 0 && skill) {
+                  onCastSlot(slotIdx);
+                }
               }}
-              className={`relative flex shrink-0 flex-col items-center justify-center border transition-colors ${
+              className={`relative flex shrink-0 touch-none select-none flex-col items-center justify-center border transition-colors ${
                 hud.maxSkillSlots > 4
                   ? 'h-9 w-9 sm:h-12 sm:w-12'
                   : 'h-10 w-10 sm:h-12 sm:w-12'
@@ -117,11 +126,20 @@ export const SkillBar: FC<SkillBarProps> = ({
           tabIndex={-1}
           data-testid="open-skill-collection-btn"
           aria-label="Mở bộ sưu tập kỹ năng"
-          onClick={(e) => {
+          onPointerDown={(e) => {
+            if (e.button > 0) return;
+            e.preventDefault();
+            e.stopPropagation();
             e.currentTarget.blur();
             onOpenCollection();
           }}
-          className={`pixel-btn flex shrink-0 cursor-pointer flex-col items-center justify-center bg-[#2a3140] text-[#f5ebd6] hover:bg-[#374053] ${
+          onClick={(e) => {
+            e.currentTarget.blur();
+            if (e.detail === 0) {
+              onOpenCollection();
+            }
+          }}
+          className={`pixel-btn flex shrink-0 touch-none select-none cursor-pointer flex-col items-center justify-center bg-[#2a3140] text-[#f5ebd6] hover:bg-[#374053] ${
             hud.maxSkillSlots > 4
               ? 'h-9 px-1.5 sm:h-12 sm:px-2.5'
               : 'h-10 px-2 sm:h-12 sm:px-2.5'

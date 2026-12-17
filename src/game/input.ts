@@ -28,7 +28,44 @@ const SKILL_KEY_SLOTS: Record<string, number> = {
   Digit4: 3,
   Digit5: 4,
   Digit6: 5,
+  Numpad1: 0,
+  Numpad2: 1,
+  Numpad3: 2,
+  Numpad4: 3,
+  Numpad5: 4,
+  Numpad6: 5,
 };
+
+const SKILL_CHAR_SLOTS: Record<string, number> = {
+  '1': 0,
+  '2': 1,
+  '3': 2,
+  '4': 3,
+  '5': 4,
+  '6': 5,
+};
+
+export function resolveSkillSlotFromKeyboardEvent(e: {
+  code?: string;
+  key?: string;
+  keyCode?: number;
+}): number | null {
+  if (e.code && e.code in SKILL_KEY_SLOTS) {
+    return SKILL_KEY_SLOTS[e.code];
+  }
+  if (e.key && e.key in SKILL_CHAR_SLOTS) {
+    return SKILL_CHAR_SLOTS[e.key];
+  }
+  if (typeof e.keyCode === 'number') {
+    if (e.keyCode >= 49 && e.keyCode <= 54) {
+      return e.keyCode - 49;
+    }
+    if (e.keyCode >= 97 && e.keyCode <= 102) {
+      return e.keyCode - 97;
+    }
+  }
+  return null;
+}
 
 export class InputManager {
   private readonly keysHeld = new Set<string>();
@@ -55,6 +92,13 @@ export class InputManager {
 
     if (e.repeat) return;
 
+    const skillSlot = resolveSkillSlotFromKeyboardEvent(e);
+    if (skillSlot !== null) {
+      e.preventDefault();
+      this.callbacks.onSkillSlot?.(skillSlot);
+      return;
+    }
+
     if (e.code === 'Escape' || e.code === 'KeyP') {
       e.preventDefault();
       this.callbacks.onPauseToggle?.();
@@ -67,9 +111,6 @@ export class InputManager {
     } else if (e.code === 'KeyE') {
       e.preventDefault();
       this.callbacks.onInteractPressed?.();
-    } else if (e.code in SKILL_KEY_SLOTS) {
-      e.preventDefault();
-      this.callbacks.onSkillSlot?.(SKILL_KEY_SLOTS[e.code]);
     } else if (e.code === 'KeyJ') {
       e.preventDefault();
       this.callbacks.onAttackPressed?.();
@@ -98,8 +139,8 @@ export class InputManager {
 
   constructor(callbacks: InputCallbacks = {}) {
     this.callbacks = callbacks;
-    window.addEventListener('keydown', this.handleKeyDown);
-    window.addEventListener('keyup', this.handleKeyUp);
+    window.addEventListener('keydown', this.handleKeyDown, true);
+    window.addEventListener('keyup', this.handleKeyUp, true);
     window.addEventListener('blur', this.handleClearInputs);
     document.addEventListener('visibilitychange', this.handleVisibilityChange);
   }
@@ -132,8 +173,8 @@ export class InputManager {
   }
 
   destroy(): void {
-    window.removeEventListener('keydown', this.handleKeyDown);
-    window.removeEventListener('keyup', this.handleKeyUp);
+    window.removeEventListener('keydown', this.handleKeyDown, true);
+    window.removeEventListener('keyup', this.handleKeyUp, true);
     window.removeEventListener('blur', this.handleClearInputs);
     document.removeEventListener('visibilitychange', this.handleVisibilityChange);
   }

@@ -1641,10 +1641,12 @@ export class SkillRuntimePool {
             }
           }
           if ((skill.effect.shieldAmount ?? 0) > 0) {
-            player.shieldHp = Math.max(
-              player.shieldHp,
-              Math.round((skill.effect.shieldAmount ?? 0) * player.skillPowerBonus)
+            const rawShield = skill.effect.shieldAmount ?? 0;
+            const scaledShield = Math.max(
+              Math.round(rawShield * player.skillPowerBonus),
+              Math.round(player.maxHp * Math.min(0.42, rawShield / 220))
             );
+            player.shieldHp = Math.max(player.shieldHp, scaledShield);
             player.shieldTimer = Math.max(player.shieldTimer, dur);
             if (combatFx) {
               combatFx.spawnText(

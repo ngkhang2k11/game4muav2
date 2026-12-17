@@ -15,7 +15,7 @@ export const PLAYER_SPRITE_HEIGHT = 40;
 export const PLAYER_HITBOX_WIDTH = 16;
 export const PLAYER_HITBOX_HEIGHT = 12;
 
-export const PLAYER_MAX_HP = 100;
+export const PLAYER_MAX_HP = 180;
 export const PLAYER_BASE_DAMAGE = 22;
 export const PLAYER_ATTACK_COOLDOWN = 0.34;
 export const PLAYER_ATTACK_RANGE = 48;
