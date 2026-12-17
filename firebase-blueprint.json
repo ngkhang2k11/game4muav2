@@ -1,0 +1,145 @@
+{
+  "entities": {
+    "Room": {
+      "title": "Room",
+      "description": "Multiplayer room directory entry used to discover a room by code and coordinate WebRTC signaling with the room host.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Unique uppercase alphanumeric room code."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the room host."
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 18,
+          "description": "Sanitized in-game display name of the host."
+        },
+        "worldId": {
+          "type": "string",
+          "enum": ["spring", "summer", "autumn", "winter"],
+          "description": "Starting seasonal world of the room."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["open", "closed"],
+          "description": "Lifecycle state of the room."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was last updated."
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "hostName",
+        "worldId",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RoomPeer": {
+      "title": "RoomPeer",
+      "description": "WebRTC signaling handshake document between a guest player and the room host.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 8,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Parent room code."
+        },
+        "guestUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the joining guest."
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the parent room host."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["offering", "answered", "closed"],
+          "description": "Signaling handshake lifecycle state."
+        },
+        "offerSdp": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 12000,
+          "description": "Guest WebRTC SDP offer."
+        },
+        "answerSdp": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 12000,
+          "description": "Host WebRTC SDP answer."
+        },
+        "guestIce": {
+          "type": "array",
+          "description": "Bounded list (max 24) of serialized ICE candidates from guest."
+        },
+        "hostIce": {
+          "type": "array",
+          "description": "Bounded list (max 24) of serialized ICE candidates from host."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the signaling peer entry was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the signaling peer entry was last updated."
+        }
+      },
+      "required": [
+        "roomCode",
+        "guestUid",
+        "hostUid",
+        "status",
+        "offerSdp",
+        "answerSdp",
+        "guestIce",
+        "hostIce",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomId}": {
+      "schema": { "$ref": "#/entities/Room" },
+      "description": "Multiplayer rooms keyed by uppercase room code."
+    },
+    "/rooms/{roomId}/peers/{peerId}": {
+      "schema": { "$ref": "#/entities/RoomPeer" },
+      "description": "WebRTC SDP/ICE signaling documents for guests joining a room."
+    }
+  }
+}

@@ -1,0 +1,209 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() >= 4 && code.size() <= 8 && code.matches('^[A-Z0-9]+$');
+    }
+
+    function isValidWorldId(worldId) {
+      return worldId is string && worldId in ['spring', 'summer', 'autumn', 'winter'];
+    }
+
+    function isValidIceList(listVal) {
+      return listVal is list
+        && listVal.size() <= 24
+        && (listVal.size() == 0 || (listVal[0] is string && listVal[0].size() <= 1024));
+    }
+
+    function isValidRoom(data, roomId) {
+      return data.keys().hasAll([
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'worldId',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'worldId',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(data.roomCode)
+        && data.roomCode == roomId
+        && isValidId(data.hostUid)
+        && data.hostName is string && data.hostName.size() >= 1 && data.hostName.size() <= 18
+        && isValidWorldId(data.worldId)
+        && data.status is string && data.status in ['open', 'closed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPeer(data) {
+      return data.keys().hasAll([
+          'roomCode',
+          'guestUid',
+          'hostUid',
+          'status',
+          'offerSdp',
+          'answerSdp',
+          'guestIce',
+          'hostIce',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'guestUid',
+          'hostUid',
+          'status',
+          'offerSdp',
+          'answerSdp',
+          'guestIce',
+          'hostIce',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidRoomCode(data.roomCode)
+        && isValidId(data.guestUid)
+        && isValidId(data.hostUid)
+        && data.status is string && data.status in ['offering', 'answered', 'closed']
+        && data.offerSdp is string && data.offerSdp.size() >= 10 && data.offerSdp.size() <= 12000
+        && data.answerSdp is string && data.answerSdp.size() <= 12000
+        && isValidIceList(data.guestIce)
+        && isValidIceList(data.hostIce)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /rooms/{roomId} {
+      // Guests look up a room directly by its room code; listing is forbidden to prevent scraping
+      allow get: if isVerifiedUser() && isValidRoomCode(roomId);
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidRoomCode(roomId)
+        && isValidRoom(incoming(), roomId)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidRoomCode(roomId)
+        && isValidRoom(incoming(), roomId)
+        && existing().status == 'open'
+        && existing().hostUid == request.auth.uid
+        && incoming().hostUid == existing().hostUid
+        && incoming().roomCode == existing().roomCode
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (incoming().status == 'closed'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          || (incoming().status == 'open'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['worldId', 'updatedAt']))
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidRoomCode(roomId)
+        && existing().hostUid == request.auth.uid;
+
+      match /peers/{peerId} {
+        allow get: if isVerifiedUser()
+          && isValidRoomCode(roomId)
+          && isValidId(peerId)
+          && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+
+        allow list: if isVerifiedUser()
+          && isValidRoomCode(roomId)
+          && (resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid);
+
+        allow create: if isVerifiedUser()
+          && isValidRoomCode(roomId)
+          && isValidId(peerId)
+          && isValidPeer(incoming())
+          && incoming().roomCode == roomId
+          && incoming().guestUid == request.auth.uid
+          && incoming().status == 'offering'
+          && incoming().answerSdp == ''
+          && incoming().hostIce.size() == 0
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
+          && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == incoming().hostUid;
+
+        allow update: if isVerifiedUser()
+          && isValidRoomCode(roomId)
+          && isValidId(peerId)
+          && isValidPeer(incoming())
+          && existing().status != 'closed'
+          && incoming().roomCode == existing().roomCode
+          && incoming().guestUid == existing().guestUid
+          && incoming().hostUid == existing().hostUid
+          && incoming().offerSdp == existing().offerSdp
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/rooms/$(roomId))
+          && (
+            // Action 1: Host answers guest WebRTC offer
+            (existing().hostUid == request.auth.uid
+              && existing().status == 'offering'
+              && incoming().status == 'answered'
+              && incoming().answerSdp.size() >= 10
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'answerSdp', 'hostIce', 'updatedAt']))
+            // Action 2: Host appends ICE candidates while answered
+            || (existing().hostUid == request.auth.uid
+              && existing().status == 'answered'
+              && incoming().status == 'answered'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['hostIce', 'updatedAt']))
+            // Action 3: Guest appends ICE candidates while offering/answered
+            || (existing().guestUid == request.auth.uid
+              && incoming().status == existing().status
+              && incoming().diff(existing()).affectedKeys().hasOnly(['guestIce', 'updatedAt']))
+            // Action 4: Host or Guest closes signaling session
+            || ((existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid)
+              && incoming().status == 'closed'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          );
+
+        allow delete: if isVerifiedUser()
+          && isValidRoomCode(roomId)
+          && isValidId(peerId)
+          && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+      }
+    }
+  }
+}

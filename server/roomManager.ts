@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import type { WebSocket } from 'ws';
 import { ChunkManager } from '../src/game/chunkManager.ts';
 import { hasCollisionAt } from '../src/game/collision.ts';
 import {
@@ -36,9 +34,26 @@ import {
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_PLAYERS_PER_ROOM = 16;
 
+export interface RoomSocket {
+  readonly readyState: number;
+  readonly OPEN: number;
+  send(data: string): void;
+}
+
+function createRandomId(): string {
+  const webCrypto = globalThis.crypto;
+  if (webCrypto && typeof webCrypto.randomUUID === 'function') {
+    return webCrypto.randomUUID();
+  }
+  return (
+    Math.random().toString(36).slice(2, 10) +
+    Math.random().toString(36).slice(2, 10)
+  );
+}
+
 interface ServerPlayer {
   id: string;
-  ws: WebSocket;
+  ws: RoomSocket;
   name: string;
   gender: PlayerGender;
   worldId: SeasonWorldId;
@@ -184,23 +199,23 @@ function toAiPlayerProxy(p: ServerPlayer): PlayerState {
 
 export class MultiplayerRoomManager {
   private readonly rooms = new Map<string, GameRoom>();
-  private readonly sockets = new Map<WebSocket, SocketMeta>();
+  private readonly sockets = new Map<RoomSocket, SocketMeta>();
 
   getRoomCount(): number {
     return this.rooms.size;
   }
 
-  registerConnection(ws: WebSocket): void {
-    const playerId = crypto.randomUUID().slice(0, 12);
+  registerConnection(ws: RoomSocket): void {
+    const playerId = createRandomId().slice(0, 12);
     this.sockets.set(ws, { playerId, roomCode: null });
   }
 
-  handleDisconnect(ws: WebSocket): void {
+  handleDisconnect(ws: RoomSocket): void {
     this.leaveRoom(ws);
     this.sockets.delete(ws);
   }
 
-  private send(ws: WebSocket, msg: ServerToClientMessage): void {
+  private send(ws: RoomSocket, msg: ServerToClientMessage): void {
     if (ws.readyState === ws.OPEN) {
       ws.send(JSON.stringify(msg));
     }
@@ -264,7 +279,7 @@ export class MultiplayerRoomManager {
         return code;
       }
     }
-    return crypto.randomUUID().slice(0, 6).toUpperCase();
+    return createRandomId().slice(0, 6).toUpperCase();
   }
 
   private broadcastRoomState(room: GameRoom): void {
@@ -280,7 +295,7 @@ export class MultiplayerRoomManager {
   }
 
   private getRoomForSocket(
-    ws: WebSocket
+    ws: RoomSocket
   ): { room: GameRoom; player: ServerPlayer; meta: SocketMeta } | null {
     const meta = this.sockets.get(ws);
     if (!meta || !meta.roomCode) return null;
@@ -291,7 +306,7 @@ export class MultiplayerRoomManager {
     return { room, player, meta };
   }
 
-  handleMessage(ws: WebSocket, raw: string): void {
+  handleMessage(ws: RoomSocket, raw: string): void {
     let msg: ClientToServerMessage;
     try {
       msg = JSON.parse(raw) as ClientToServerMessage;
@@ -344,7 +359,7 @@ export class MultiplayerRoomManager {
   }
 
   private createRoom(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'room:create' }>
   ): void {
     const meta = this.sockets.get(ws);
@@ -358,7 +373,11 @@ export class MultiplayerRoomManager {
       : 'spring';
     const gender: PlayerGender = isValidGender(msg.gender) ? msg.gender : 'male';
     const name = sanitizePlayerName(msg.playerName);
-    const code = this.generateUniqueRoomCode();
+    const requestedCode = msg.roomCode ? normalizeRoomCode(msg.roomCode) : '';
+    const code =
+      requestedCode.length >= 4 && !this.rooms.has(requestedCode)
+        ? requestedCode
+        : this.generateUniqueRoomCode();
 
     const room: GameRoom = {
       code,
@@ -423,7 +442,7 @@ export class MultiplayerRoomManager {
   }
 
   private joinRoom(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'room:join' }>
   ): void {
     const meta = this.sockets.get(ws);
@@ -524,7 +543,7 @@ export class MultiplayerRoomManager {
     );
   }
 
-  private leaveRoom(ws: WebSocket): void {
+  private leaveRoom(ws: RoomSocket): void {
     const ctx = this.getRoomForSocket(ws);
     if (!ctx) return;
     const { room, player, meta } = ctx;
@@ -565,7 +584,7 @@ export class MultiplayerRoomManager {
   }
 
   private handlePlayerSync(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'player:sync' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -620,7 +639,7 @@ export class MultiplayerRoomManager {
   }
 
   private handlePlayerHeal(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'player:heal' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -637,7 +656,7 @@ export class MultiplayerRoomManager {
   }
 
   private handlePlayerRespawn(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'player:respawn' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -659,7 +678,7 @@ export class MultiplayerRoomManager {
   }
 
   private handlePlayerAction(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'player:action' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -686,7 +705,7 @@ export class MultiplayerRoomManager {
   }
 
   private handleHitMonster(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'combat:hit_monster' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -805,7 +824,7 @@ export class MultiplayerRoomManager {
   }
 
   private handleHitPlayer(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'combat:hit_player' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -918,7 +937,7 @@ export class MultiplayerRoomManager {
   }
 
   private handleAllianceRequest(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'alliance:request' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -966,7 +985,7 @@ export class MultiplayerRoomManager {
   }
 
   private handleAllianceRespond(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'alliance:respond' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -1002,7 +1021,7 @@ export class MultiplayerRoomManager {
   }
 
   private handleAllianceBreak(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'alliance:break' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);
@@ -1023,7 +1042,7 @@ export class MultiplayerRoomManager {
   }
 
   private handlePartyTeleport(
-    ws: WebSocket,
+    ws: RoomSocket,
     msg: Extract<ClientToServerMessage, { type: 'party:teleport' }>
   ): void {
     const ctx = this.getRoomForSocket(ws);

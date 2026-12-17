@@ -74,6 +74,7 @@ export type ClientToServerMessage =
       playerName: string;
       gender: PlayerGender;
       worldId: SeasonWorldId;
+      roomCode?: string;
     }
   | {
       type: 'room:join';

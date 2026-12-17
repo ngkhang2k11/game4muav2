@@ -1,3 +1,4 @@
+import { FirebaseRtcSession } from './firebaseTransport';
 import type {
   ClientToServerMessage,
   ServerToClientMessage,
@@ -12,6 +13,8 @@ export interface MultiplayerClientHandlers {
 
 export class MultiplayerClient {
   private ws: WebSocket | null = null;
+  private firebaseSession: FirebaseRtcSession | null = null;
+  private transport: 'none' | 'ws' | 'firebase' = 'none';
   private handlers: MultiplayerClientHandlers;
   private pendingQueue: ClientToServerMessage[] = [];
   private manualClose = false;
@@ -26,12 +29,15 @@ export class MultiplayerClient {
   }
 
   isConnected(): boolean {
+    if (this.transport === 'firebase') {
+      return this.firebaseSession !== null && this.firebaseSession.isOpen();
+    }
     return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
   }
 
   private async checkServerHealth(): Promise<{ ok: boolean; status?: number }> {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 4000);
+    const timer = window.setTimeout(() => controller.abort(), 3500);
     try {
       const res = await fetch('/api/health', {
         method: 'GET',
@@ -89,6 +95,7 @@ export class MultiplayerClient {
         }
         opened = true;
         settled = true;
+        this.transport = 'ws';
         while (this.pendingQueue.length > 0) {
           const next = this.pendingQueue.shift()!;
           ws.send(JSON.stringify(next));
@@ -112,6 +119,7 @@ export class MultiplayerClient {
           this.ws = null;
         }
         if (opened) {
+          this.transport = 'none';
           this.pendingQueue.length = 0;
           if (!this.manualClose) {
             this.handlers.onClose?.();
@@ -136,8 +144,72 @@ export class MultiplayerClient {
     });
   }
 
+  private async connectViaFirebase(): Promise<void> {
+    const session = new FirebaseRtcSession({
+      onMessage: (msg) => this.handlers.onMessage(msg),
+      onClose: () => {
+        if (this.firebaseSession === session) {
+          this.firebaseSession = null;
+          this.transport = 'none';
+          if (!this.manualClose) {
+            this.handlers.onClose?.();
+          }
+        }
+      },
+      onError: (message) => {
+        this.handlers.onError?.(message);
+      },
+    });
+    this.firebaseSession = session;
+    try {
+      await session.prepare();
+      if (this.manualClose) {
+        session.close(true);
+        if (this.firebaseSession === session) {
+          this.firebaseSession = null;
+        }
+        throw new Error('Kết nối đã bị hủy.');
+      }
+      this.transport = 'firebase';
+      while (this.pendingQueue.length > 0) {
+        const next = this.pendingQueue.shift()!;
+        void this.dispatchFirebaseMessage(session, next);
+      }
+      this.handlers.onOpen?.();
+    } catch (err) {
+      session.close(true);
+      if (this.firebaseSession === session) {
+        this.firebaseSession = null;
+      }
+      this.transport = 'none';
+      throw err;
+    }
+  }
+
+  private async dispatchFirebaseMessage(
+    session: FirebaseRtcSession,
+    msg: ClientToServerMessage
+  ): Promise<void> {
+    try {
+      await session.send(msg);
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : '';
+      const friendlyMessage =
+        rawMsg && !rawMsg.trim().startsWith('{')
+          ? rawMsg
+          : 'Không thể kết nối phòng trực tuyến. Vui lòng kiểm tra đăng nhập Google và thử lại.';
+      this.handlers.onMessage({
+        type: 'room:error',
+        message: friendlyMessage,
+      });
+    }
+  }
+
   connect(): Promise<void> {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.transport === 'ws' && this.ws?.readyState === WebSocket.OPEN) {
+      return Promise.resolve();
+    }
+    if (this.transport === 'firebase' && this.firebaseSession) {
       return Promise.resolve();
     }
     if (this.connectPromise) {
@@ -154,34 +226,30 @@ export class MultiplayerClient {
         throw new Error('Kết nối đã bị hủy.');
       }
 
-      try {
-        await this.openSocketOnce(url);
-        return;
-      } catch (firstErr) {
-        if (this.manualClose) {
-          throw firstErr;
-        }
-        await new Promise((r) => window.setTimeout(r, 350));
-        if (this.manualClose) {
-          throw firstErr;
-        }
+      if (health.ok) {
         try {
           await this.openSocketOnce(url);
           return;
-        } catch {
-          const retryHealth = health.ok ? health : await this.checkServerHealth();
-          if (!retryHealth.ok) {
-            throw new Error(
-              retryHealth.status
-                ? `Máy chủ phòng chưa sẵn sàng (HTTP ${retryHealth.status}).`
-                : 'Không thể kết nối tới máy chủ phòng.'
-            );
+        } catch (firstErr) {
+          if (this.manualClose) {
+            throw firstErr;
           }
-          throw new Error(
-            'Không thể mở kết nối WebSocket tới máy chủ phòng. Vui lòng tải lại trang và thử lại.'
-          );
+          await new Promise((r) => window.setTimeout(r, 350));
+          if (this.manualClose) {
+            throw firstErr;
+          }
+          try {
+            await this.openSocketOnce(url);
+            return;
+          } catch {
+            // Fall through to Firebase P2P transport if WebSocket upgrade was blocked
+          }
         }
       }
+
+      // Static/shared hosting without backend server (e.g. HTTP 404 on /api/health)
+      // or blocked WS upgrade: seamlessly use Firebase Firestore + WebRTC P2P rooms.
+      await this.connectViaFirebase();
     };
 
     this.connectPromise = run().finally(() => {
@@ -192,6 +260,11 @@ export class MultiplayerClient {
   }
 
   send(msg: ClientToServerMessage): void {
+    if (this.transport === 'firebase' && this.firebaseSession) {
+      void this.dispatchFirebaseMessage(this.firebaseSession, msg);
+      return;
+    }
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
     } else if (
@@ -205,6 +278,12 @@ export class MultiplayerClient {
   disconnect(): void {
     this.manualClose = true;
     this.pendingQueue.length = 0;
+
+    if (this.firebaseSession) {
+      this.firebaseSession.close(true);
+      this.firebaseSession = null;
+    }
+
     if (this.ws) {
       try {
         if (this.ws.readyState === WebSocket.OPEN) {
@@ -216,5 +295,7 @@ export class MultiplayerClient {
       }
       this.ws = null;
     }
+
+    this.transport = 'none';
   }
 }
