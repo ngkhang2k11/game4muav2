@@ -197,7 +197,7 @@ export class MultiplayerClient {
       const friendlyMessage =
         rawMsg && !rawMsg.trim().startsWith('{')
           ? rawMsg
-          : 'Không thể kết nối phòng trực tuyến. Vui lòng kiểm tra đăng nhập Google và thử lại.';
+          : 'Không thể kết nối phòng trực tuyến. Hãy kiểm tra lại mã phòng hoặc thử lại.';
       this.handlers.onMessage({
         type: 'room:error',
         message: friendlyMessage,

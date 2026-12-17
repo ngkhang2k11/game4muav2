@@ -19,10 +19,6 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -109,10 +105,10 @@ service cloud.firestore {
 
     match /rooms/{roomId} {
       // Guests look up a room directly by its room code; listing is forbidden to prevent scraping
-      allow get: if isVerifiedUser() && isValidRoomCode(roomId);
+      allow get: if isSignedIn() && isValidRoomCode(roomId);
       allow list: if false;
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidRoomCode(roomId)
         && isValidRoom(incoming(), roomId)
         && incoming().hostUid == request.auth.uid
@@ -120,7 +116,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidRoomCode(roomId)
         && isValidRoom(incoming(), roomId)
         && existing().status == 'open'
@@ -136,21 +132,21 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['worldId', 'updatedAt']))
         );
 
-      allow delete: if isVerifiedUser()
+      allow delete: if isSignedIn()
         && isValidRoomCode(roomId)
         && existing().hostUid == request.auth.uid;
 
       match /peers/{peerId} {
-        allow get: if isVerifiedUser()
+        allow get: if isSignedIn()
           && isValidRoomCode(roomId)
           && isValidId(peerId)
           && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
 
-        allow list: if isVerifiedUser()
+        allow list: if isSignedIn()
           && isValidRoomCode(roomId)
           && (resource.data.hostUid == request.auth.uid || resource.data.guestUid == request.auth.uid);
 
-        allow create: if isVerifiedUser()
+        allow create: if isSignedIn()
           && isValidRoomCode(roomId)
           && isValidId(peerId)
           && isValidPeer(incoming())
@@ -165,7 +161,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.status == 'open'
           && get(/databases/$(database)/documents/rooms/$(roomId)).data.hostUid == incoming().hostUid;
 
-        allow update: if isVerifiedUser()
+        allow update: if isSignedIn()
           && isValidRoomCode(roomId)
           && isValidId(peerId)
           && isValidPeer(incoming())
@@ -199,7 +195,7 @@ service cloud.firestore {
               && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
           );
 
-        allow delete: if isVerifiedUser()
+        allow delete: if isSignedIn()
           && isValidRoomCode(roomId)
           && isValidId(peerId)
           && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);

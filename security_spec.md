@@ -1,7 +1,7 @@
 # Security Specification & Payload-First TDD
 
 ## 1. Data Invariants
-1. **Room Ownership & Identity**: A `/rooms/{roomId}` document can only be created by a verified signed-in user (`request.auth.token.email_verified == true`), with `hostUid == request.auth.uid`, `roomCode == roomId`, `status == 'open'`, `createdAt == request.time`, and `updatedAt == request.time`.
+1. **Room Ownership & Identity**: A `/rooms/{roomId}` document can only be created by an authenticated user (`request.auth != null`, including Firebase Anonymous Auth), with `hostUid == request.auth.uid`, `roomCode == roomId`, `status == 'open'`, `createdAt == request.time`, and `updatedAt == request.time`.
 2. **No Room Scraping (`allow list` forbidden on `/rooms`)**: Guests join by exact `roomCode` via `get`; listing `/rooms` is explicitly denied (`allow list: if false;`) to prevent enumeration.
 3. **Terminal Room Locking**: Once a room transitions to `status == 'closed'`, no further updates are permitted. Only the `hostUid` may close the room.
 4. **Master Gate on `/rooms/{roomId}/peers/{peerId}`**: A signaling peer document may only be created if the parent room exists and has `status == 'open'`, and the incoming `hostUid` matches the parent room's `hostUid`.
@@ -14,7 +14,7 @@
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (Must All Be Denied)
 1. **Unauthenticated Room Create**: `auth = null`, creating `/rooms/ABC123`.
-2. **Unverified Email Room Create**: `auth.token.email_verified = false`, creating `/rooms/ABC123`.
+2. **Guest UID Spoofing on Peer**: `auth.uid = 'anon1'`, creating `/rooms/ABC123/peers/p1` with `guestUid = 'anon2'`.
 3. **Host UID Spoofing**: `auth.uid = 'userA'`, creating `/rooms/ABC123` with `hostUid = 'userB'`.
 4. **Shadow Field Injection on Room**: Creating `/rooms/ABC123` with extra field `isAdmin: true`.
 5. **Oversized Room Code / Path ID Poisoning**: Creating `/rooms/${'A'.repeat(200)}` or mismatched `roomCode != roomId`.

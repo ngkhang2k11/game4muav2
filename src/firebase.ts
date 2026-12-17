@@ -1,9 +1,8 @@
 import { initializeApp } from 'firebase/app';
 import {
-  GoogleAuthProvider,
   getAuth,
   onAuthStateChanged,
-  signInWithPopup,
+  signInAnonymously,
   type User,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
@@ -91,7 +90,7 @@ function waitForInitialAuth(): Promise<User | null> {
         unsub();
         resolve(auth.currentUser);
       }
-    }, 1200);
+    }, 1000);
     const unsub = onAuthStateChanged(auth, (user) => {
       if (!done) {
         done = true;
@@ -103,18 +102,16 @@ function waitForInitialAuth(): Promise<User | null> {
   });
 }
 
-export async function ensureGoogleSignedIn(): Promise<User> {
+export async function ensureFirebaseSignedIn(): Promise<User> {
   const existingUser = await waitForInitialAuth();
   if (existingUser) {
     return existingUser;
   }
 
-  const provider = new GoogleAuthProvider();
-  provider.setCustomParameters({ prompt: 'select_account' });
   try {
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInAnonymously(auth);
     if (!result.user) {
-      throw new Error('Không thể xác thực tài khoản Google.');
+      throw new Error('Không thể khởi tạo phiên kết nối phòng.');
     }
     return result.user;
   } catch (err) {
@@ -122,16 +119,14 @@ export async function ensureGoogleSignedIn(): Promise<User> {
       typeof err === 'object' && err !== null && 'code' in err
         ? String((err as { code?: unknown }).code)
         : '';
-    if (code === 'auth/popup-blocked') {
+    if (
+      code === 'auth/operation-not-allowed' ||
+      code === 'auth/admin-restricted-operation'
+    ) {
       throw new Error(
-        'Trình duyệt đã chặn cửa sổ đăng nhập Google. Vui lòng cho phép pop-up và thử lại.'
+        'Chưa bật đăng nhập ẩn danh (Anonymous) trong Firebase Console. Hãy bật Anonymous tại Authentication → Sign-in method rồi thử lại.'
       );
     }
-    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-      throw new Error('Bạn đã hủy đăng nhập Google để mở phòng trực tuyến.');
-    }
-    throw new Error(
-      'Cần đăng nhập Google để tạo hoặc vào phòng trên liên kết chia sẻ.'
-    );
+    throw new Error('Không thể khởi tạo phiên kết nối phòng trực tuyến.');
   }
 }

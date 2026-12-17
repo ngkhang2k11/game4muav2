@@ -17,7 +17,7 @@ import {
 } from '../../server/roomManager.ts';
 import {
   db,
-  ensureGoogleSignedIn,
+  ensureFirebaseSignedIn,
   handleFirestoreError,
   OperationType,
 } from '../firebase';
@@ -143,7 +143,7 @@ export class FirebaseRtcSession {
   }
 
   async prepare(): Promise<void> {
-    await ensureGoogleSignedIn();
+    await ensureFirebaseSignedIn();
   }
 
   async send(msg: ClientToServerMessage): Promise<void> {
@@ -181,7 +181,7 @@ export class FirebaseRtcSession {
   private async startHostRoom(
     msg: Extract<ClientToServerMessage, { type: 'room:create' }>
   ): Promise<void> {
-    const user = await ensureGoogleSignedIn();
+    const user = await ensureFirebaseSignedIn();
     if (this.closed) return;
 
     const hostName = sanitizeHostName(msg.playerName);
@@ -469,7 +469,7 @@ export class FirebaseRtcSession {
   private async startGuestJoin(
     msg: Extract<ClientToServerMessage, { type: 'room:join' }>
   ): Promise<void> {
-    const user = await ensureGoogleSignedIn();
+    const user = await ensureFirebaseSignedIn();
     if (this.closed) return;
 
     const roomCode = sanitizeRoomCode(msg.roomCode);
