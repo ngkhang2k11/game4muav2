@@ -21,6 +21,7 @@ import type {
   RemotePlayerView,
   RemoteSlashEffect,
   RenderStats,
+  Vector2,
   WorldChunk,
 } from './types';
 
@@ -96,7 +97,8 @@ export class GameRenderer {
     skillRuntime?: SkillRuntimePool,
     stormRevealed = false,
     remotePlayers: readonly RemotePlayerView[] = [],
-    remoteSlashes: readonly RemoteSlashEffect[] = []
+    remoteSlashes: readonly RemoteSlashEffect[] = [],
+    mouseAimWorld: Vector2 | null = null
   ): RenderStats {
     ctx.save();
     ctx.imageSmoothingEnabled = false;
@@ -262,6 +264,7 @@ export class GameRenderer {
     }
 
     if (
+      currentWorldId !== 'quest' &&
       isRectVisible(
         {
           x: EYE_OF_STORM_WORLD_X - 240,
@@ -386,6 +389,9 @@ export class GameRenderer {
     this.drawProjectiles(ctx, combatFx, camera);
     particles.render(ctx, camera);
     this.drawFloatingTexts(ctx, combatFx, camera);
+    if (mouseAimWorld) {
+      this.drawMouseAimReticle(ctx, mouseAimWorld, elapsedSec);
+    }
 
     ctx.restore();
 
@@ -674,7 +680,7 @@ export class GameRenderer {
         ctx.fill();
         ctx.stroke();
       } else if (m.activeSkillKind === 'shockwave') {
-        const rankBoost = Math.max(0, m.tierRank - 5);
+        const rankBoost = Math.min(4, Math.max(0, m.tierRank - 5));
         const shockRadius = 74 + rankBoost * 12;
         ctx.fillStyle = `rgba(255, 75, 85, ${0.12 + pulse * 0.12})`;
         ctx.strokeStyle = `rgba(255, 105, 80, ${0.65 + pulse * 0.35})`;
@@ -705,7 +711,7 @@ export class GameRenderer {
     }
 
     if (m.aiState === 'skill_cast' && m.activeSkillKind === 'shockwave') {
-      const rankBoost = Math.max(0, m.tierRank - 5);
+      const rankBoost = Math.min(4, Math.max(0, m.tierRank - 5));
       const shockRadius = 74 + rankBoost * 12;
       ctx.strokeStyle = tier.color;
       ctx.lineWidth = 3;
@@ -822,7 +828,7 @@ export class GameRenderer {
     ctx.fillStyle = tier.color;
     ctx.fillText(tier.roman, bx - 5, by + barH * 0.5);
 
-    // Elite status icon/crown above bar for High+ tiers (Overlord gets double violet-gold crown)
+    // Elite status icon/crown above bar for High+ tiers (Mythic+ gets violet-gold, Overlord Lv10 gets jeweled crown)
     if (isElite) {
       const cx = Math.round(m.x);
       const cy = by - 5;
@@ -837,7 +843,38 @@ export class GameRenderer {
         ctx.fillStyle = '#ffd859';
         ctx.fillRect(cx - 2, cy - 1, 4, 1);
       }
+      if (m.tierRank >= 10) {
+        ctx.fillStyle = '#7ce8ff';
+        ctx.fillRect(cx, cy - 2, 1, 1);
+      }
     }
+  }
+
+  private drawMouseAimReticle(
+    ctx: CanvasRenderingContext2D,
+    target: Vector2,
+    elapsedSec: number
+  ): void {
+    const ax = Math.round(target.x);
+    const ay = Math.round(target.y);
+    const pulse = Math.sin(elapsedSec * 6) > 0 ? 1 : 0;
+    const gap = 3 + pulse;
+
+    ctx.save();
+    ctx.fillStyle = '#0e1117';
+    ctx.fillRect(ax - gap - 4, ay - 1, 4, 3);
+    ctx.fillRect(ax + gap + 1, ay - 1, 4, 3);
+    ctx.fillRect(ax - 1, ay - gap - 4, 3, 4);
+    ctx.fillRect(ax - 1, ay + gap + 1, 3, 4);
+
+    ctx.fillStyle = '#ffd859';
+    ctx.fillRect(ax - gap - 3, ay, 3, 1);
+    ctx.fillRect(ax + gap + 1, ay, 3, 1);
+    ctx.fillRect(ax, ay - gap - 3, 1, 3);
+    ctx.fillRect(ax, ay + gap + 1, 1, 3);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(ax, ay, 1, 1);
+    ctx.restore();
   }
 
   private drawEyeOfStormArenaSigil(

@@ -1,6 +1,6 @@
 import { useEffect, useState, type FC, type RefObject } from 'react';
 import { WORLD_META } from '../game/constants';
-import type { HudSnapshot, SeasonWorldId } from '../game/types';
+import type { HudSnapshot, WorldId } from '../game/types';
 import { SkillBar } from './SkillBar';
 import { TouchDpad } from './TouchDpad';
 
@@ -17,9 +17,10 @@ interface GameHudProps {
   onTouchVector: (x: number, y: number) => void;
   onOpenMultiplayer?: () => void;
   onRespondAlliance?: (fromId: string, accept: boolean) => void;
+  onJoinTeammatesQuest?: () => void;
 }
 
-const WorldPixelIcon: FC<{ worldId: SeasonWorldId }> = ({ worldId }) => {
+const WorldPixelIcon: FC<{ worldId: WorldId }> = ({ worldId }) => {
   const accent = WORLD_META[worldId].accent;
   return (
     <svg
@@ -50,6 +51,7 @@ export const GameHud: FC<GameHudProps> = ({
   onTouchVector,
   onOpenMultiplayer,
   onRespondAlliance,
+  onJoinTeammatesQuest,
 }) => {
   const [showTouchPad, setShowTouchPad] = useState(false);
 
@@ -123,7 +125,9 @@ export const GameHud: FC<GameHudProps> = ({
           className="pixel-panel pointer-events-none fixed top-[176px] left-1/2 z-20 -translate-x-1/2 px-4 py-1.5 text-center sm:top-4"
         >
           <div className="text-xs font-bold tracking-wide text-[#f5ebd6]">
-            {hud.inEyeOfStorm ? hud.gateTransitionLabel : `Cửa Giao Mùa → ${hud.gateTransitionLabel}`}
+            {hud.inEyeOfStorm || hud.worldId === 'quest'
+              ? hud.gateTransitionLabel
+              : `Cửa Giao Mùa → ${hud.gateTransitionLabel}`}
           </div>
         </div>
       )}
@@ -327,15 +331,92 @@ export const GameHud: FC<GameHudProps> = ({
               <span
                 data-testid="hud-eye-compass"
                 className={`font-pixel-mono truncate text-[10px] sm:text-[11px] ${
-                  hud.inEyeOfStorm ? 'font-bold text-[#c985ff]' : 'text-[#9fa9bc]'
+                  hud.worldId === 'quest'
+                    ? 'font-bold text-[#42f59e]'
+                    : hud.inEyeOfStorm
+                    ? 'font-bold text-[#c985ff]'
+                    : 'text-[#9fa9bc]'
                 }`}
               >
-                {hud.inEyeOfStorm
+                {hud.worldId === 'quest'
+                  ? 'Thế Giới Nhiệm Vụ · Cửa Trở Về phía Bắc'
+                  : hud.inEyeOfStorm
                   ? 'Mắt Bão · Tâm (10k,10k)'
                   : `Mắt Bão (10k,10k): ${hud.eyeOfStormDirection} ${hud.eyeOfStormDistanceTiles} ô`}
               </span>
             </div>
           </div>
+
+          {/* Active Quest Objective Tracker */}
+          {hud.quest && (
+            <div
+              data-testid="hud-quest-panel"
+              className="pixel-panel pointer-events-auto flex w-44 flex-col gap-1 border-[#42f59e] px-2.5 py-1.5 sm:w-56 sm:px-3"
+            >
+              <div className="flex items-baseline justify-between gap-1.5">
+                <span className="truncate text-[11px] font-bold tracking-wide text-[#42f59e] sm:text-xs">
+                  {hud.quest.title}
+                </span>
+                <span className="font-pixel-mono shrink-0 text-[10px] font-bold text-[#ffd859]">
+                  Đợt {hud.quest.wave}/{hud.quest.maxWaves}
+                </span>
+              </div>
+              <span className="text-[10px] leading-snug text-[#dfd6c3]">
+                {hud.quest.completed
+                  ? 'Hoàn thành! Chuẩn bị thử thách kế tiếp...'
+                  : hud.quest.objective}
+              </span>
+              <div className="h-2 w-full border border-[#0b0d11] bg-[#1a2422]">
+                <div
+                  className="h-full bg-[#42f59e] transition-all duration-150"
+                  style={{
+                    width: `${
+                      hud.quest.targetKills > 0
+                        ? Math.max(
+                            0,
+                            Math.min(
+                              100,
+                              Math.round(
+                                (hud.quest.kills / hud.quest.targetKills) * 100
+                              )
+                            )
+                          )
+                        : 100
+                    }%`,
+                  }}
+                />
+              </div>
+              <div className="font-pixel-mono flex items-center justify-between gap-1.5 text-[10px] text-[#cfc6b4]">
+                <span>
+                  {hud.quest.kills}/{hud.quest.targetKills} quái · +{hud.quest.rewardPowerPoints} SM
+                </span>
+                {hud.quest.coOpCount > 1 && (
+                  <span className="shrink-0 font-bold text-[#7ce8ff]">
+                    {hud.quest.coOpCount} đồng đội
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Join Teammates in Quest Button */}
+          {isMultiplayer &&
+            hud.worldId !== 'quest' &&
+            hud.teammatesInQuestCount > 0 &&
+            onJoinTeammatesQuest && (
+              <button
+                type="button"
+                tabIndex={-1}
+                data-testid="join-teammates-quest-btn"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  onJoinTeammatesQuest();
+                }}
+                className="pixel-btn pointer-events-auto min-h-[44px] max-w-[214px] cursor-pointer whitespace-nowrap border-[#42f59e] bg-[#132b24] px-2.5 py-1.5 text-left text-[11px] font-bold text-[#9cf5ba] hover:bg-[#1b3d33] sm:max-w-none"
+              >
+                Vào Nhiệm Vụ cùng đồng đội ({hud.teammatesInQuestCount})
+              </button>
+            )}
 
           {/* Multiplayer Room Button */}
           {isMultiplayer && onOpenMultiplayer && (
@@ -471,11 +552,15 @@ export const GameHud: FC<GameHudProps> = ({
                 e.currentTarget.blur();
                 onEnterGate();
               }}
-              className="pixel-btn pointer-events-auto cursor-pointer whitespace-nowrap bg-[#1e2430] px-3 py-1.5 text-xs font-bold text-[#f5ebd6] hover:bg-[#2a3344]"
+              className="pixel-btn pointer-events-auto min-h-[44px] cursor-pointer whitespace-nowrap bg-[#1e2430] px-3 py-1.5 text-xs font-bold text-[#f5ebd6] hover:bg-[#2a3344]"
               style={{ borderColor: hud.nearbyGate.accent }}
             >
               <span className="font-pixel-mono mr-1.5 text-[#ffd859]">[E]</span>
-              Bước qua {hud.nearbyGate.label} · {hud.nearbyGate.targetWorldName}
+              {hud.nearbyGate.kind === 'return'
+                ? 'Bước qua Cửa Trở Về · Quay lại thế giới cũ'
+                : hud.nearbyGate.kind === 'quest'
+                ? 'Bước qua Cửa Nhiệm Vụ · Vào Thế Giới Nhiệm Vụ'
+                : `Bước qua ${hud.nearbyGate.label} · ${hud.nearbyGate.targetWorldName}`}
             </button>
           )}
 

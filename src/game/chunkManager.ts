@@ -16,10 +16,10 @@ import type {
   MonsterEntity,
   PropEntity,
   Rect,
-  SeasonWorldId,
   TileType,
   Vector2,
   WorldChunk,
+  WorldId,
   WorldQueryProvider,
 } from './types.ts';
 import { getWorldGenerator } from './worlds/registry.ts';
@@ -28,7 +28,7 @@ import {
   isWorldPosNearEyeOfStorm,
   sampleEyeOfStormTile,
 } from './worlds/eyeOfStorm.ts';
-import type { SeasonalWorldGenerator, TileSample } from './worlds/types.ts';
+import type { TileSample, WorldGenerator } from './worlds/types.ts';
 
 export function makeChunkKey(cx: number, cy: number): string {
   return `${cx},${cy}`;
@@ -36,7 +36,7 @@ export function makeChunkKey(cx: number, cy: number): string {
 
 interface MonsterRespawnTicket {
   sourceId: string;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   cx: number;
   cy: number;
   slot: number;
@@ -49,17 +49,17 @@ export class ChunkManager implements WorldQueryProvider {
   readonly chunkTiles = CHUNK_TILES;
   readonly chunkPx = CHUNK_PX;
 
-  private worldId: SeasonWorldId;
+  private worldId: WorldId;
   private seed: number;
   private gateSalt = 0;
-  private generator: SeasonalWorldGenerator;
+  private generator: WorldGenerator;
   private readonly chunks = new Map<string, WorldChunk>();
   private readonly sampleCache = new Map<string, TileSample>();
 
   /** Active monsters belonging to currently loaded chunks */
   readonly monsters: MonsterEntity[] = [];
   /** Tracks monsters slain per world during the session */
-  private readonly defeatedByWorld = new Map<SeasonWorldId, Set<string>>();
+  private readonly defeatedByWorld = new Map<WorldId, Set<string>>();
   private readonly respawnQueue: MonsterRespawnTicket[] = [];
   private respawnGeneration = 0;
   private dynamicObstaclesProvider: ((rect: Rect, out: Rect[]) => void) | null = null;
@@ -68,7 +68,7 @@ export class ChunkManager implements WorldQueryProvider {
   private lastCenterCY: number | null = null;
 
   constructor(
-    worldId: SeasonWorldId = 'spring',
+    worldId: WorldId = 'spring',
     seed: number = DEFAULT_WORLD_SEED
   ) {
     this.worldId = worldId;
@@ -88,7 +88,7 @@ export class ChunkManager implements WorldQueryProvider {
     }
   }
 
-  getWorldId(): SeasonWorldId {
+  getWorldId(): WorldId {
     return this.worldId;
   }
 
@@ -120,7 +120,7 @@ export class ChunkManager implements WorldQueryProvider {
     return this.chunks.get(makeChunkKey(cx, cy));
   }
 
-  private getDefeatedSet(worldId: SeasonWorldId): Set<string> {
+  private getDefeatedSet(worldId: WorldId): Set<string> {
     let set = this.defeatedByWorld.get(worldId);
     if (!set) {
       set = new Set<string>();
@@ -135,7 +135,7 @@ export class ChunkManager implements WorldQueryProvider {
     respawnDelaySec = 6.5
   ): void {
     this.getDefeatedSet(monster.worldId).add(monster.id);
-    if (!scheduleRespawn) return;
+    if (!scheduleRespawn || monster.worldId === 'quest') return;
     if (this.respawnQueue.some((t) => t.sourceId === monster.id)) return;
 
     const cx = Math.floor(monster.homeX / this.chunkPx);
@@ -157,6 +157,7 @@ export class ChunkManager implements WorldQueryProvider {
     playerX: number,
     playerY: number
   ): MonsterEntity[] {
+    if (this.worldId === 'quest') return [];
     const spawned: MonsterEntity[] = [];
     for (let i = this.respawnQueue.length - 1; i >= 0; i--) {
       const ticket = this.respawnQueue[i];
@@ -189,9 +190,10 @@ export class ChunkManager implements WorldQueryProvider {
     return spawned;
   }
 
-  exportDefeatedByWorld(): Partial<Record<SeasonWorldId, string[]>> {
-    const out: Partial<Record<SeasonWorldId, string[]>> = {};
+  exportDefeatedByWorld(): Partial<Record<WorldId, string[]>> {
+    const out: Partial<Record<WorldId, string[]>> = {};
     for (const [w, ids] of this.defeatedByWorld.entries()) {
+      if (w === 'quest') continue;
       if (ids.size > 0) {
         out[w] = Array.from(ids);
       }
@@ -200,13 +202,13 @@ export class ChunkManager implements WorldQueryProvider {
   }
 
   restoreDefeatedByWorld(
-    data: Partial<Record<SeasonWorldId, string[]>> | undefined
+    data: Partial<Record<WorldId, string[]>> | undefined
   ): void {
     this.defeatedByWorld.clear();
     if (!data) return;
     for (const [w, list] of Object.entries(data)) {
       if (Array.isArray(list) && list.length > 0) {
-        this.defeatedByWorld.set(w as SeasonWorldId, new Set(list));
+        this.defeatedByWorld.set(w as WorldId, new Set(list));
       }
     }
   }
@@ -216,7 +218,7 @@ export class ChunkManager implements WorldQueryProvider {
     this.respawnQueue.length = 0;
   }
 
-  switchWorld(nextWorldId: SeasonWorldId, nextSeed: number = this.seed): void {
+  switchWorld(nextWorldId: WorldId, nextSeed: number = this.seed): void {
     this.unloadAll();
     this.worldId = nextWorldId;
     this.seed = nextSeed;
@@ -389,7 +391,8 @@ export class ChunkManager implements WorldQueryProvider {
     const key = `${wx},${wy}`;
     const cached = this.sampleCache.get(key);
     if (cached) return cached;
-    const eyeOverlay = sampleEyeOfStormTile(wx, wy);
+    const eyeOverlay =
+      this.worldId === 'quest' ? null : sampleEyeOfStormTile(wx, wy);
     const sample = eyeOverlay ?? this.generator.sampleTile(wx, wy, this.seed);
     this.sampleCache.set(key, sample);
     return sample;
@@ -421,12 +424,17 @@ export class ChunkManager implements WorldQueryProvider {
       this.seed,
       (wx, wy) => this.sampleWorldTile(wx, wy)
     );
-    const props = rawProps.filter(
-      (p) => !isWorldPosNearEyeOfStorm(p.x + p.width * 0.5, p.y + p.height * 0.5, 2)
-    );
-    const eyeProps = generateEyeOfStormChunkProps(cx, cy);
-    for (let i = 0; i < eyeProps.length; i++) {
-      props.push(eyeProps[i]);
+    const props =
+      this.worldId === 'quest'
+        ? rawProps
+        : rawProps.filter(
+            (p) => !isWorldPosNearEyeOfStorm(p.x + p.width * 0.5, p.y + p.height * 0.5, 2)
+          );
+    if (this.worldId !== 'quest') {
+      const eyeProps = generateEyeOfStormChunkProps(cx, cy);
+      for (let i = 0; i < eyeProps.length; i++) {
+        props.push(eyeProps[i]);
+      }
     }
 
     return {

@@ -11,8 +11,8 @@ import type {
   PlayerState,
   PropEntity,
   RemotePlayerView,
-  SeasonWorldId,
   Vector2,
+  WorldId,
 } from './types';
 
 export const MINIMAP_WINDOW_COLS = 52;
@@ -52,7 +52,7 @@ export class MinimapRenderer {
 
   private lastTileX: number | null = null;
   private lastTileY: number | null = null;
-  private lastWorldId: SeasonWorldId | null = null;
+  private lastWorldId: WorldId | null = null;
   private lastSeed: number | null = null;
 
   constructor(width = 160, height = 120) {
@@ -223,30 +223,32 @@ export class MinimapRenderer {
       ctx.fillRect(gx - 1, gy - 1, 2, 2);
     }
 
-    // Eye of the Storm center marker when within minimap range
-    const eyePos = worldToLocalMinimap(
-      EYE_OF_STORM_WORLD_X,
-      EYE_OF_STORM_WORLD_Y,
-      centerTileX,
-      centerTileY,
-      chunks.tileSize,
-      this.width,
-      this.height
-    );
-    if (
-      eyePos.x >= 2 &&
-      eyePos.x <= this.width - 2 &&
-      eyePos.y >= 2 &&
-      eyePos.y <= this.height - 2
-    ) {
-      const ex = Math.round(eyePos.x);
-      const ey = Math.round(eyePos.y);
-      ctx.fillStyle = '#0e1117';
-      ctx.fillRect(ex - 4, ey - 4, 8, 8);
-      ctx.fillStyle = '#c985ff';
-      ctx.fillRect(ex - 3, ey - 3, 6, 6);
-      ctx.fillStyle = '#ffd859';
-      ctx.fillRect(ex - 1, ey - 1, 2, 2);
+    // Eye of the Storm center marker when within minimap range (seasonal worlds only)
+    if (worldId !== 'quest') {
+      const eyePos = worldToLocalMinimap(
+        EYE_OF_STORM_WORLD_X,
+        EYE_OF_STORM_WORLD_Y,
+        centerTileX,
+        centerTileY,
+        chunks.tileSize,
+        this.width,
+        this.height
+      );
+      if (
+        eyePos.x >= 2 &&
+        eyePos.x <= this.width - 2 &&
+        eyePos.y >= 2 &&
+        eyePos.y <= this.height - 2
+      ) {
+        const ex = Math.round(eyePos.x);
+        const ey = Math.round(eyePos.y);
+        ctx.fillStyle = '#0e1117';
+        ctx.fillRect(ex - 4, ey - 4, 8, 8);
+        ctx.fillStyle = '#c985ff';
+        ctx.fillRect(ex - 3, ey - 3, 6, 6);
+        ctx.fillStyle = '#ffd859';
+        ctx.fillRect(ex - 1, ey - 1, 2, 2);
+      }
     }
 
     // Camera viewport rectangle

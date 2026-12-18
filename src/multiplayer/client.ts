@@ -41,6 +41,13 @@ export class MultiplayerClient {
     if (this.serverHealthAvailable === false) {
       return { ok: false };
     }
+    if (
+      typeof window !== 'undefined' &&
+      window.location.hostname.endsWith('.vercel.app')
+    ) {
+      this.serverHealthAvailable = false;
+      return { ok: false };
+    }
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 1500);
     try {
@@ -171,8 +178,22 @@ export class MultiplayerClient {
       },
     });
     this.firebaseSession = session;
+    let prepareTimer: number | null = null;
     try {
-      await session.prepare();
+      await Promise.race([
+        session.prepare(),
+        new Promise<never>((_, reject) => {
+          prepareTimer = window.setTimeout(() => {
+            reject(
+              new Error(
+                formatWebViewHint(
+                  'Quá thời gian kết nối tới máy chủ phòng trực tuyến.'
+                )
+              )
+            );
+          }, 8500);
+        }),
+      ]);
       if (this.manualClose) {
         session.close(true);
         if (this.firebaseSession === session) {
@@ -193,6 +214,10 @@ export class MultiplayerClient {
       }
       this.transport = 'none';
       throw err;
+    } finally {
+      if (prepareTimer !== null) {
+        window.clearTimeout(prepareTimer);
+      }
     }
   }
 

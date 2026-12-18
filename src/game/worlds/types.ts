@@ -1,12 +1,12 @@
-import type { BiomeKind, PropEntity, SeasonWorldId, TileType, Vector2 } from '../types.ts';
+import type { BiomeKind, PropEntity, TileType, Vector2, WorldId } from '../types.ts';
 
 export interface TileSample {
   tile: TileType;
   biome: BiomeKind;
 }
 
-export interface SeasonalWorldGenerator {
-  readonly id: SeasonWorldId;
+export interface WorldGenerator {
+  readonly id: WorldId;
   sampleTile(wx: number, wy: number, seed: number): TileSample;
   generateChunkProps(
     cx: number,
@@ -16,3 +16,5 @@ export interface SeasonalWorldGenerator {
   ): PropEntity[];
   getSpawnPoint(seed: number): Vector2;
 }
+
+export type SeasonalWorldGenerator = WorldGenerator;

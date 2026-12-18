@@ -1,9 +1,9 @@
 import type { FC } from 'react';
 import { WORLD_META } from '../game/constants';
-import type { SeasonWorldId } from '../game/types';
+import type { WorldId } from '../game/types';
 
 interface PauseModalProps {
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   seed: number;
   roomCode?: string | null;
   onResume: () => void;

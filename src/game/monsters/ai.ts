@@ -139,7 +139,7 @@ function triggerEliteSkillCast(
   allMonsters: readonly MonsterEntity[],
   callbacks: MonsterAiCallbacks
 ): void {
-  const rankBoost = Math.max(0, m.tierRank - 5); // 0=high, 1=very_high, 2=extreme, 3=overlord
+  const rankBoost = Math.min(4, Math.max(0, m.tierRank - 5)); // 0=V, 1=VI, 2=VII, 3=VIII, 4=IX/X
   const skill = m.activeSkillKind;
 
   if (skill === 'rally') {
@@ -399,10 +399,10 @@ export function updateMonsters(
         const dir = normalizeVector(toPlayerX, toPlayerY);
         m.facing = resolveFacingDirection(dir.x, dir.y, m.facing);
 
-        // Elite (High / Very High / Extreme) tactical decisions: heal, flee, teleport, skills, sprint
+        // Elite (Ranks V..X) tactical decisions: heal, flee, teleport, skills, sprint
         if (isElite) {
           const hpRatio = m.hp / m.maxHp;
-          const maxHeals = m.tierRank === 5 ? 2 : m.tierRank === 6 ? 3 : 4;
+          const maxHeals = m.tierRank === 5 ? 2 : m.tierRank === 6 ? 3 : m.tierRank >= 9 ? 5 : 4;
 
           // 1. Heal when wounded (reposition via teleport or sprint-flee if crowded)
           if (
@@ -418,7 +418,7 @@ export function updateMonsters(
                 m.aiState = 'teleport_out';
                 m.stateTimer = 0.26;
                 m.teleportCooldownTimer =
-                  m.tierRank === 5 ? 7.5 : m.tierRank === 6 ? 6.0 : 4.8;
+                  m.tierRank === 5 ? 7.5 : m.tierRank === 6 ? 6.0 : m.tierRank >= 9 ? 3.8 : 4.8;
                 callbacks.onMonsterTeleport?.(m.x, m.y, 'out', tierSpec.color);
                 break;
               }
@@ -434,7 +434,7 @@ export function updateMonsters(
             m.stateTimer = 1.35;
             m.healTickAccumulator = 0.45;
             m.healCooldownTimer =
-              m.tierRank === 5 ? 11.0 : m.tierRank === 6 ? 9.5 : 8.0;
+              m.tierRank === 5 ? 11.0 : m.tierRank === 6 ? 9.5 : m.tierRank >= 9 ? 6.8 : 8.0;
             m.healCount += 1;
             m.walkPhase = 0;
             break;
@@ -461,7 +461,7 @@ export function updateMonsters(
               m.aiState = 'teleport_out';
               m.stateTimer = 0.26;
               m.teleportCooldownTimer =
-                m.tierRank === 5 ? 7.5 : m.tierRank === 6 ? 6.0 : 4.8;
+                m.tierRank === 5 ? 7.5 : m.tierRank === 6 ? 6.0 : m.tierRank >= 9 ? 3.8 : 4.8;
               callbacks.onMonsterTeleport?.(m.x, m.y, 'out', tierSpec.color);
               break;
             }
@@ -475,7 +475,7 @@ export function updateMonsters(
           ) {
             activeAttackTokens++;
             if (
-              m.tierRank >= 8 &&
+              m.tierRank >= 10 &&
               monsters.some(
                 (ally) =>
                   ally !== m &&
@@ -603,7 +603,7 @@ export function updateMonsters(
         const moved = steerMove(m, dirX, dirY, m.speed * 1.55, dt, world);
         m.walkPhase = (m.walkPhase + moved * 0.22) % (Math.PI * 2);
 
-        const maxHeals = m.tierRank === 5 ? 2 : m.tierRank === 6 ? 3 : 4;
+        const maxHeals = m.tierRank === 5 ? 2 : m.tierRank === 6 ? 3 : m.tierRank >= 9 ? 5 : 4;
         if (m.stateTimer <= 0 || distToPlayer >= 135) {
           m.isSprinting = false;
           if (
@@ -615,7 +615,7 @@ export function updateMonsters(
             m.stateTimer = 1.35;
             m.healTickAccumulator = 0.45;
             m.healCooldownTimer =
-              m.tierRank === 5 ? 11.0 : m.tierRank === 6 ? 9.5 : 8.0;
+              m.tierRank === 5 ? 11.0 : m.tierRank === 6 ? 9.5 : m.tierRank >= 9 ? 6.8 : 8.0;
             m.healCount += 1;
           } else if (m.skillCooldownTimer <= 0) {
             const aim = normalizeVector(toPlayerX, toPlayerY);
@@ -658,7 +658,7 @@ export function updateMonsters(
             m.activeSkillKind = distToPlayer < 74 ? 'nova' : 'barrage';
             m.aiState = 'skill_windup';
             m.stateTimer = 0.42;
-            m.skillCooldownTimer = m.tierRank === 7 ? 3.1 : 3.8;
+            m.skillCooldownTimer = m.tierRank >= 7 ? 3.1 : 3.8;
           } else {
             m.aiState = 'chase';
           }
@@ -673,7 +673,7 @@ export function updateMonsters(
 
         if (m.healTickAccumulator <= 0) {
           m.healTickAccumulator += 0.45;
-          const pct = m.tierRank === 7 ? 0.09 : m.tierRank === 6 ? 0.075 : 0.065;
+          const pct = m.tierRank >= 7 ? 0.09 : m.tierRank === 6 ? 0.075 : 0.065;
           const healAmt = Math.max(10, Math.round(m.maxHp * pct));
           const before = m.hp;
           m.hp = Math.min(m.maxHp, m.hp + healAmt);

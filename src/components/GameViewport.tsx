@@ -76,6 +76,8 @@ const INITIAL_HUD: HudSnapshot = {
   shieldHp: 0,
   nearbyGate: null,
   gateTransitionLabel: null,
+  quest: null,
+  teammatesInQuestCount: 0,
   inEyeOfStorm: false,
   eyeOfStormDistanceTiles: 14142,
   eyeOfStormDirection: '↘',
@@ -298,6 +300,9 @@ export function GameViewport() {
           }}
           onRespondAlliance={(fromId, accept) =>
             engineRef.current?.respondAlliance(fromId, accept)
+          }
+          onJoinTeammatesQuest={() =>
+            engineRef.current?.joinTeammatesInQuest()
           }
         />
       )}

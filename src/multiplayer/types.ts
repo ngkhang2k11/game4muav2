@@ -5,14 +5,16 @@ import type {
   MonsterSpeciesId,
   MonsterTierId,
   PlayerGender,
+  QuestHudState,
   SeasonWorldId,
+  WorldId,
 } from '../game/types';
 
 export interface RoomPlayerSummary {
   id: string;
   name: string;
   gender: PlayerGender;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   x: number;
   y: number;
   facing: CardinalDirection;
@@ -44,7 +46,7 @@ export interface SyncedMonsterState {
   id: string;
   species: MonsterSpeciesId;
   tier: MonsterTierId;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   x: number;
   y: number;
   homeX: number;
@@ -87,7 +89,7 @@ export type ClientToServerMessage =
     }
   | {
       type: 'player:sync';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       x: number;
       y: number;
       facing: CardinalDirection;
@@ -110,13 +112,13 @@ export type ClientToServerMessage =
     }
   | {
       type: 'player:respawn';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       x: number;
       y: number;
     }
   | {
       type: 'player:action';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       action: 'slash' | 'skill';
       x: number;
       y: number;
@@ -126,7 +128,7 @@ export type ClientToServerMessage =
     }
   | {
       type: 'combat:hit_monster';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       monsterId: string;
       damage: number;
       pushX: number;
@@ -140,7 +142,7 @@ export type ClientToServerMessage =
     }
   | {
       type: 'combat:hit_player';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       targetId: string;
       damage: number;
       pushX: number;
@@ -164,10 +166,13 @@ export type ClientToServerMessage =
     }
   | {
       type: 'party:teleport';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       targetIds: string[];
       toX: number;
       toY: number;
+    }
+  | {
+      type: 'quest:join_teammates';
     };
 
 export type ServerToClientMessage =
@@ -178,11 +183,12 @@ export type ServerToClientMessage =
       hostId: string;
       seed: number;
       gateSalt: number;
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       players: RoomPlayerSummary[];
       alliances: [string, string][];
       pendingRequests: AllianceRequest[];
       monsters: SyncedMonsterState[];
+      quest?: QuestHudState | null;
     }
   | {
       type: 'room:error';
@@ -197,14 +203,15 @@ export type ServerToClientMessage =
     }
   | {
       type: 'world:snapshot';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       players: RoomPlayerSummary[];
       monsters: SyncedMonsterState[];
+      quest?: QuestHudState | null;
     }
   | {
       type: 'player:action';
       playerId: string;
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       action: 'slash' | 'skill';
       x: number;
       y: number;
@@ -214,7 +221,7 @@ export type ServerToClientMessage =
     }
   | {
       type: 'monster:damaged';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       monsterId: string;
       hp: number;
       maxHp: number;
@@ -227,7 +234,7 @@ export type ServerToClientMessage =
     }
   | {
       type: 'monster:killed';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       monsterId: string;
       killerId: string;
       killerName: string;
@@ -235,7 +242,7 @@ export type ServerToClientMessage =
     }
   | {
       type: 'monster:fx';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       kind: 'projectile' | 'heal' | 'teleport' | 'skill';
       monsterId: string;
       x: number;
@@ -251,7 +258,7 @@ export type ServerToClientMessage =
     }
   | {
       type: 'player:damaged';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       targetId: string;
       attackerId: string | null;
       attackerName: string | null;
@@ -273,10 +280,17 @@ export type ServerToClientMessage =
     }
   | {
       type: 'party:teleport';
-      worldId: SeasonWorldId;
+      worldId: WorldId;
       toX: number;
       toY: number;
       fromName: string;
+    }
+  | {
+      type: 'quest:completed';
+      questId: string;
+      title: string;
+      rewardPowerPoints: number;
+      rewardsByPlayer: Record<string, number>;
     };
 
 export function makeAllianceKey(a: string, b: string): string {

@@ -86,6 +86,7 @@ import {
   type UpgradeSkillResult,
 } from './skills/upgrades';
 import type { SkillCooldownMap } from './skills/types';
+import { QuestSession } from './quest/questSystem';
 import { MONSTER_SPECIES, MONSTER_TIERS } from './monsters/catalog';
 import {
   EYE_OF_STORM_APPROACH_TILE_X,
@@ -98,6 +99,7 @@ import {
   createRandomGateSalt,
   findNearestInteractableGate,
   findTriggeredGate,
+  type PortalGate,
 } from './worlds/gates';
 import type {
   CameraState,
@@ -107,9 +109,11 @@ import type {
   MultiplayerNoticeHud,
   PlayerGender,
   PlayerState,
+  QuestHudState,
   RemotePlayerView,
   RemoteSlashEffect,
   SeasonWorldId,
+  Vector2,
 } from './types';
 
 const PLAYER_NAME_STORAGE_KEY = 'fsw_player_name_v1';
@@ -167,6 +171,11 @@ export class GameEngine {
   private gateTransitionLabel: string | null = null;
   private syncVersion = 0;
   private pendingAimAngle: number | null = null;
+  private mouseClientX: number | null = null;
+  private mouseClientY: number | null = null;
+  private hasMouseAim = false;
+  private readonly onPointerMoveBound: (e: PointerEvent) => void;
+  private readonly onPointerDownBound: (e: PointerEvent) => void;
   private listeners: EngineListeners;
   private lastSnapshotKey = '';
 
@@ -182,6 +191,18 @@ export class GameEngine {
   private runGateSalt: number;
   private wasInEyeOfStorm = false;
   private eyeBannerTimer = 0;
+
+  private questReturnPose: {
+    worldId: SeasonWorldId;
+    x: number;
+    y: number;
+    facing: CardinalDirection;
+  } | null = null;
+  private soloQuestSession: QuestSession | null = null;
+  private mpQuestState: QuestHudState | null = null;
+
+  private readonly soloBaseStormAuthority: boolean;
+  private soloProgressBackup: PlayerProgressRecord | null = null;
 
   private readonly mpClient: MultiplayerClient;
   private mpMode: 'solo' | 'multiplayer' = 'solo';
@@ -218,7 +239,8 @@ export class GameEngine {
     this.listeners = listeners;
     this.sound = new SoundManager();
     this.storage = options.storage ?? new LocalStorageProgressAdapter();
-    this.hasStormAuthority = Boolean(options.stormBearer);
+    this.soloBaseStormAuthority = Boolean(options.stormBearer);
+    this.hasStormAuthority = this.soloBaseStormAuthority;
 
     const saved = this.storage.load();
     const initialWorld = options.initialWorld ?? saved?.worldId ?? 'spring';
@@ -323,6 +345,7 @@ export class GameEngine {
       onMessage: (msg) => this.handleServerMessage(msg),
       onClose: () => {
         if (this.mpMode === 'multiplayer' || this.mpStatus === 'connecting') {
+          const wasMultiplayer = this.mpMode === 'multiplayer';
           this.mpStatus = 'error';
           this.mpError = 'Mất kết nối tới máy chủ phòng.';
           this.mpMode = 'solo';
@@ -335,6 +358,9 @@ export class GameEngine {
           this.remotePlayers = [];
           this.remoteSlashes = [];
           this.monsterServerTargets.clear();
+          if (wasMultiplayer) {
+            this.restoreSoloStateAfterMultiplayer();
+          }
           this.setGameState('title');
         }
       },
@@ -385,6 +411,23 @@ export class GameEngine {
         }
       },
     });
+
+    this.onPointerMoveBound = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') {
+        this.mouseClientX = e.clientX;
+        this.mouseClientY = e.clientY;
+        this.hasMouseAim = true;
+      }
+    };
+    this.onPointerDownBound = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') {
+        this.mouseClientX = e.clientX;
+        this.mouseClientY = e.clientY;
+        this.hasMouseAim = true;
+      }
+    };
+    window.addEventListener('pointermove', this.onPointerMoveBound, { passive: true });
+    window.addEventListener('pointerdown', this.onPointerDownBound, { passive: true });
 
     this.setGameState(options.initialState ?? 'title');
   }
@@ -438,8 +481,48 @@ export class GameEngine {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    window.removeEventListener('pointermove', this.onPointerMoveBound);
+    window.removeEventListener('pointerdown', this.onPointerDownBound);
     this.chunks.unloadAll();
     this.input.destroy();
+  }
+
+  setMouseScreenPosition(clientX: number, clientY: number): void {
+    this.mouseClientX = clientX;
+    this.mouseClientY = clientY;
+    this.hasMouseAim = true;
+  }
+
+  getMouseWorldPosition(): Vector2 | null {
+    if (!this.hasMouseAim || this.mouseClientX === null || this.mouseClientY === null) {
+      return null;
+    }
+    if (typeof this.mainCanvas.getBoundingClientRect !== 'function') {
+      return null;
+    }
+    const rect = this.mainCanvas.getBoundingClientRect();
+    return {
+      x: (this.mouseClientX - rect.left) / this.camera.zoom + this.camera.x,
+      y: (this.mouseClientY - rect.top) / this.camera.zoom + this.camera.y,
+    };
+  }
+
+  private resolveAimAngle(clientX?: number, clientY?: number): number {
+    if (clientX !== undefined && clientY !== undefined) {
+      this.mouseClientX = clientX;
+      this.mouseClientY = clientY;
+      this.hasMouseAim = true;
+    }
+    const worldTarget = this.getMouseWorldPosition();
+    if (worldTarget) {
+      const dx = worldTarget.x - this.player.x;
+      const dy = worldTarget.y - (this.player.y - 6);
+      if (Math.hypot(dx, dy) > 2) {
+        this.player.facing = resolveFacingDirection(dx, dy, this.player.facing);
+        return Math.atan2(dy, dx);
+      }
+    }
+    return facingToAngle(this.player.facing);
   }
 
   private savePlayerName(name: string): string {
@@ -469,11 +552,14 @@ export class GameEngine {
     this.emitHudSnapshot(true);
     try {
       await this.mpClient.connect();
+      const rawWorld = this.chunks.getWorldId();
+      const startWorld: SeasonWorldId =
+        rawWorld === 'quest' ? (this.questReturnPose?.worldId ?? 'spring') : rawWorld;
       this.mpClient.send({
         type: 'room:create',
         playerName: cleanName,
         gender: this.player.gender,
-        worldId: this.chunks.getWorldId(),
+        worldId: startWorld,
       });
     } catch (err) {
       this.mpStatus = 'error';
@@ -519,6 +605,7 @@ export class GameEngine {
   }
 
   leaveMultiplayerRoom(): void {
+    const wasMultiplayer = this.mpMode === 'multiplayer';
     this.mpClient.disconnect();
     this.mpMode = 'solo';
     this.mpStatus = 'idle';
@@ -533,15 +620,11 @@ export class GameEngine {
     this.remotePlayers = [];
     this.remoteSlashes = [];
     this.monsterServerTargets.clear();
-    this.runGateSalt = createRandomGateSalt();
-    this.chunks.setGateSalt(this.runGateSalt);
-    const saved = this.storage.load();
-    this.chunks.clearDefeatedHistory();
-    if (saved) {
-      this.chunks.restoreDefeatedByWorld(saved.defeatedByWorld);
+    this.mpQuestState = null;
+    this.questReturnPose = null;
+    if (wasMultiplayer) {
+      this.restoreSoloStateAfterMultiplayer();
     }
-    this.chunks.switchWorld(this.chunks.getWorldId(), DEFAULT_WORLD_SEED);
-    this.resetPlayerPosition();
     this.setGameState('title');
   }
 
@@ -722,6 +805,9 @@ export class GameEngine {
   private handleServerMessage(msg: ServerToClientMessage): void {
     switch (msg.type) {
       case 'room:joined': {
+        if (this.mpMode !== 'multiplayer') {
+          this.soloProgressBackup = this.captureSoloProgressRecord();
+        }
         this.mpMode = 'multiplayer';
         this.mpStatus = 'connected';
         this.mpError = null;
@@ -734,11 +820,18 @@ export class GameEngine {
         this.mpNotices = [];
         this.remoteSlashes = [];
         this.remotePlayers = [];
+        this.monsterServerTargets.clear();
+        this.savedPoses.clear();
+        this.questReturnPose = null;
+        this.soloQuestSession = null;
+        this.mpQuestState = msg.quest ?? null;
 
         this.runGateSalt = msg.gateSalt;
         this.chunks.setGateSalt(msg.gateSalt);
         this.chunks.clearDefeatedHistory();
         this.chunks.switchWorld(msg.worldId, msg.seed);
+
+        this.resetPlayerForFreshMultiplayerRoom();
 
         const me = msg.players.find((p) => p.id === msg.playerId);
         if (me) {
@@ -749,15 +842,6 @@ export class GameEngine {
           this.player.x = spawn.x;
           this.player.y = spawn.y;
         }
-        this.player.facing = 'down';
-        this.player.isMoving = false;
-        this.player.walkPhase = 0;
-        syncPlayerEvolutionStats(this.player, true, this.hasStormAuthority);
-        this.player.shieldHp = 0;
-        this.player.shieldTimer = 0;
-        this.player.invulnTimer = 0.8;
-        this.player.knockbackVx = 0;
-        this.player.knockbackVy = 0;
 
         this.chunks.updateAroundPosition(this.player.x, this.player.y);
         this.reconcileServerMonsters(msg.monsters);
@@ -769,7 +853,7 @@ export class GameEngine {
         snapCameraToTarget(this.camera, this.player.x, this.player.y);
         this.sendPlayerSyncNow();
         this.pushMpNotice(
-          `Đã vào phòng ${msg.roomCode}! Đánh quái cùng bạn bè hoặc mời liên minh.`,
+          `Đã vào phòng ${msg.roomCode}! Nhân vật bắt đầu từ Cấp 1 — đánh quái hoặc mời liên minh.`,
           'info'
         );
         this.startGame();
@@ -809,6 +893,10 @@ export class GameEngine {
         }
         this.mpRoomPlayers = Array.from(byId.values());
         this.syncRemotePlayersFromSummaries(this.mpRoomPlayers);
+        if (msg.worldId === 'quest' && msg.quest !== undefined) {
+          this.mpQuestState = msg.quest;
+          this.emitHudSnapshot(false);
+        }
         break;
       }
 
@@ -1092,11 +1180,13 @@ export class GameEngine {
       }
 
       case 'party:teleport': {
-        if (
-          this.mpMode !== 'multiplayer' ||
-          msg.worldId !== this.chunks.getWorldId()
-        ) {
-          return;
+        if (this.mpMode !== 'multiplayer') return;
+        if (msg.worldId !== this.chunks.getWorldId()) {
+          if (msg.worldId === 'quest') {
+            this.enterQuestWorld();
+          } else {
+            return;
+          }
         }
         this.player.x = msg.toX;
         this.player.y = msg.toY;
@@ -1114,6 +1204,46 @@ export class GameEngine {
         this.sendPlayerSyncNow();
         break;
       }
+
+      case 'quest:completed': {
+        if (this.mpMode !== 'multiplayer') return;
+        const reward = this.mpPlayerId
+          ? (msg.rewardsByPlayer[this.mpPlayerId] ?? msg.rewardPowerPoints)
+          : msg.rewardPowerPoints;
+        if (reward > 0) {
+          const award = applyPowerPointsGain(
+            {
+              level: this.player.level,
+              levelPoints: this.player.levelPoints,
+              totalPowerPoints: this.player.powerPoints,
+            },
+            reward
+          );
+          this.player.level = award.next.level;
+          this.player.levelPoints = award.next.levelPoints;
+          this.player.powerPoints = award.next.totalPowerPoints;
+          syncPlayerEvolutionStats(this.player, false, this.hasStormAuthority);
+          if (this.player.hp > 0) {
+            this.player.hp = this.player.maxHp;
+          }
+          if (award.levelsGained > 0) {
+            syncPlayerEvolutionStats(this.player, true, this.hasStormAuthority);
+            this.player.levelUpEffectTimer = 1.35;
+            this.handleLevelUp(this.player.level, award.levelsGained);
+          }
+          this.combatFx.spawnText(
+            this.player.x,
+            this.player.y - 34,
+            `+${reward} SM · HOÀN THÀNH NV!`,
+            '#42f59e'
+          );
+          this.particles.spawnBurst(this.player.x, this.player.y - 12, '#42f59e', 24);
+          this.sound.playLevelUp();
+          this.sendPlayerSyncNow();
+          this.emitHudSnapshot(true);
+        }
+        break;
+      }
     }
   }
 
@@ -1129,8 +1259,61 @@ export class GameEngine {
               killedMonster,
               !isEyeOfStormBossId(killedMonster.id)
             );
+            if (
+              this.mpMode === 'solo' &&
+              this.chunks.getWorldId() === 'quest' &&
+              this.soloQuestSession
+            ) {
+              const outcome = this.soloQuestSession.onMonsterKilled(
+                killedMonster.id,
+                this.player.level,
+                this.chunks
+              );
+              for (let i = 0; i < outcome.newMonsters.length; i++) {
+                const nm = outcome.newMonsters[i];
+                this.chunks.monsters.push(nm);
+                this.particles.spawnBurst(nm.x, nm.y - 8, '#42f59e', 10);
+              }
+              if (outcome.waveAdvanced) {
+                this.combatFx.spawnText(
+                  this.player.x,
+                  this.player.y - 36,
+                  `LÀN SÓNG ${this.soloQuestSession.wave}/${this.soloQuestSession.trial.waves.length}`,
+                  '#ffd859'
+                );
+              } else if (outcome.questCompleted) {
+                const award = applyPowerPointsGain(
+                  {
+                    level: this.player.level,
+                    levelPoints: this.player.levelPoints,
+                    totalPowerPoints: this.player.powerPoints,
+                  },
+                  outcome.rewardPowerPoints
+                );
+                this.player.level = award.next.level;
+                this.player.levelPoints = award.next.levelPoints;
+                this.player.powerPoints = award.next.totalPowerPoints;
+                if (this.player.hp > 0) {
+                  this.player.hp = this.player.maxHp;
+                }
+                if (award.levelsGained > 0) {
+                  syncPlayerEvolutionStats(this.player, true, this.hasStormAuthority);
+                  this.player.levelUpEffectTimer = 1.35;
+                  this.handleLevelUp(this.player.level, award.levelsGained);
+                }
+                this.combatFx.spawnText(
+                  this.player.x,
+                  this.player.y - 36,
+                  `+${outcome.rewardPowerPoints} SM · HOÀN THÀNH NV!`,
+                  '#42f59e'
+                );
+                this.particles.spawnBurst(this.player.x, this.player.y - 10, '#42f59e', 24);
+                this.sound.playLevelUp();
+              }
+            }
           }
           this.saveProgress();
+          this.emitHudSnapshot(true);
         } else {
           this.sound.playHit();
         }
@@ -1200,20 +1383,33 @@ export class GameEngine {
     return callbacks;
   }
 
-  saveProgress(): PlayerProgressRecord {
-    const currentWorld = this.chunks.getWorldId();
+  private captureSoloProgressRecord(): PlayerProgressRecord {
+    const rawWorld = this.chunks.getWorldId();
+    const currentWorld: SeasonWorldId =
+      rawWorld === 'quest'
+        ? (this.questReturnPose?.worldId ?? 'spring')
+        : rawWorld;
     const posesByWorld: PlayerProgressRecord['posesByWorld'] = {};
     for (const [w, pose] of this.savedPoses.entries()) {
       posesByWorld[w] = pose;
     }
-    posesByWorld[currentWorld] = {
-      x: Math.round(this.player.x),
-      y: Math.round(this.player.y),
-      facing: this.player.facing,
-    };
+    if (rawWorld === 'quest') {
+      if (this.questReturnPose) {
+        posesByWorld[currentWorld] = {
+          x: Math.round(this.questReturnPose.x),
+          y: Math.round(this.questReturnPose.y),
+          facing: this.questReturnPose.facing,
+        };
+      }
+    } else {
+      posesByWorld[currentWorld] = {
+        x: Math.round(this.player.x),
+        y: Math.round(this.player.y),
+        facing: this.player.facing,
+      };
+    }
 
-    this.syncVersion += 1;
-    const record: PlayerProgressRecord = {
+    return {
       schemaVersion: 1,
       syncVersion: this.syncVersion,
       updatedAt: Date.now(),
@@ -1232,6 +1428,166 @@ export class GameEngine {
       skillLevels: { ...this.skillLevels },
       pendingSkillChoices: this.pendingSkillChoices,
     };
+  }
+
+  private resetPlayerForFreshMultiplayerRoom(): void {
+    this.hasStormAuthority = false;
+    this.stormRevealed = false;
+    this.wasInEyeOfStorm = false;
+    this.eyeBannerTimer = 0;
+
+    this.player.facing = 'down';
+    this.player.isMoving = false;
+    this.player.walkPhase = 0;
+    this.player.level = 1;
+    this.player.levelPoints = 0;
+    this.player.powerPoints = 0;
+    this.player.kills = 0;
+    this.player.maxHp = PLAYER_MAX_HP;
+    syncPlayerEvolutionStats(this.player, true, false);
+
+    this.unlockedSkills = createInitialUnlockedSkills(false);
+    this.equippedSkills = createInitialLoadout(false, this.unlockedSkills);
+    this.skillLevels = normalizeSkillLevels(undefined, this.unlockedSkills);
+    this.pendingSkillChoices = 0;
+    this.levelUpChoiceOpen = false;
+    this.collectionOpen = false;
+    this.levelUpBannerTimer = 0;
+    this.levelUpBannerLevel = null;
+    this.levelUpBannerStage = '';
+    this.levelUpBannerSkill = null;
+    resetAllCooldowns(this.skillCooldowns);
+
+    this.player.levelUpEffectTimer = 0;
+    this.player.invulnTimer = 0.8;
+    this.player.hitFlashTimer = 0;
+    this.player.attackCooldown = 0;
+    this.player.attackBufferTimer = 0;
+    this.player.shieldHp = 0;
+    this.player.shieldTimer = 0;
+    this.player.speedBuffPct = 0;
+    this.player.speedBuffTimer = 0;
+    this.player.combatTimer = 0;
+    this.player.knockbackVx = 0;
+    this.player.knockbackVy = 0;
+    this.pendingGameOverTimer = 0;
+  }
+
+  private restoreSoloStateAfterMultiplayer(): void {
+    this.hasStormAuthority = this.soloBaseStormAuthority;
+    this.stormRevealed = false;
+    this.questReturnPose = null;
+    this.soloQuestSession = null;
+    this.mpQuestState = null;
+    const record = this.soloProgressBackup ?? this.storage.load();
+    this.soloProgressBackup = null;
+
+    this.savedPoses.clear();
+    this.chunks.clearDefeatedHistory();
+
+    if (record) {
+      this.runGateSalt = record.runGateSalt ?? createRandomGateSalt();
+      this.chunks.setGateSalt(this.runGateSalt);
+      this.chunks.restoreDefeatedByWorld(record.defeatedByWorld);
+      this.chunks.switchWorld(record.worldId, record.seed);
+
+      for (const [w, pose] of Object.entries(record.posesByWorld)) {
+        if (pose) {
+          this.savedPoses.set(w as SeasonWorldId, pose);
+        }
+      }
+      const restoredPose = this.savedPoses.get(record.worldId);
+      const spawn = this.chunks.getSpawnPoint();
+      this.player.gender = record.gender ?? 'male';
+      this.player.x = restoredPose ? restoredPose.x : spawn.x;
+      this.player.y = restoredPose ? restoredPose.y : spawn.y;
+      this.player.facing = restoredPose ? restoredPose.facing : 'down';
+      this.player.level = record.level;
+      this.player.levelPoints = record.levelPoints;
+      this.player.powerPoints = record.totalPowerPoints;
+      this.player.kills = record.kills;
+      syncPlayerEvolutionStats(this.player, true, this.hasStormAuthority);
+
+      this.unlockedSkills = normalizeUnlockedSkills({
+        rawUnlocked: record.unlockedSkills,
+        level: this.player.level,
+        hasStormAuthority: this.hasStormAuthority,
+        fallbackEquipped: record.equippedSkills,
+      });
+      this.equippedSkills = record.equippedSkills
+        ? normalizeEquippedLoadout(
+            record.equippedSkills,
+            this.hasStormAuthority,
+            this.unlockedSkills
+          )
+        : createInitialLoadout(this.hasStormAuthority, this.unlockedSkills);
+      this.skillLevels = normalizeSkillLevels(
+        record.skillLevels,
+        this.unlockedSkills
+      );
+      this.pendingSkillChoices = record.pendingSkillChoices ?? 0;
+      if (this.pendingSkillChoices > 0 && !this.hasAnyAvailableSkillChoice()) {
+        this.pendingSkillChoices = 0;
+      }
+    } else {
+      this.runGateSalt = createRandomGateSalt();
+      this.chunks.setGateSalt(this.runGateSalt);
+      this.chunks.switchWorld('spring', DEFAULT_WORLD_SEED);
+      const spawn = this.chunks.getSpawnPoint();
+      this.player.x = spawn.x;
+      this.player.y = spawn.y;
+      this.player.facing = 'down';
+      this.player.level = 1;
+      this.player.levelPoints = 0;
+      this.player.powerPoints = 0;
+      this.player.kills = 0;
+      this.player.maxHp = PLAYER_MAX_HP;
+      syncPlayerEvolutionStats(this.player, true, this.hasStormAuthority);
+      this.unlockedSkills = createInitialUnlockedSkills(this.hasStormAuthority);
+      this.equippedSkills = createInitialLoadout(
+        this.hasStormAuthority,
+        this.unlockedSkills
+      );
+      this.skillLevels = {};
+      this.pendingSkillChoices = 0;
+    }
+
+    this.player.isMoving = false;
+    this.player.walkPhase = 0;
+    this.player.shieldHp = 0;
+    this.player.shieldTimer = 0;
+    this.player.speedBuffPct = 0;
+    this.player.speedBuffTimer = 0;
+    this.player.combatTimer = 0;
+    this.player.invulnTimer = 0;
+    this.player.hitFlashTimer = 0;
+    this.player.knockbackVx = 0;
+    this.player.knockbackVy = 0;
+    this.levelUpChoiceOpen = false;
+    this.collectionOpen = false;
+    this.pendingGameOverTimer = 0;
+    this.levelUpBannerTimer = 0;
+    this.levelUpBannerLevel = null;
+    this.levelUpBannerStage = '';
+    this.levelUpBannerSkill = null;
+    this.wasInEyeOfStorm = false;
+    this.eyeBannerTimer = 0;
+    resetAllCooldowns(this.skillCooldowns);
+    this.particles.clear();
+    this.combatFx.clear();
+    this.skillRuntime.clear();
+    this.chunks.updateAroundPosition(this.player.x, this.player.y);
+    snapCameraToTarget(this.camera, this.player.x, this.player.y);
+    this.minimap.invalidate();
+  }
+
+  saveProgress(): PlayerProgressRecord {
+    const record = this.captureSoloProgressRecord();
+    if (this.mpMode === 'multiplayer') {
+      return record;
+    }
+    this.syncVersion += 1;
+    record.syncVersion = this.syncVersion;
     this.storage.save(record);
     return record;
   }
@@ -1457,7 +1813,7 @@ export class GameEngine {
 
     const rank = getSkillLevel(this.skillLevels, skill.id);
     const effectiveSkill = getEffectiveSkillDefinition(skill, rank);
-    const aimAngle = facingToAngle(this.player.facing);
+    const aimAngle = this.resolveAimAngle();
     const worldId = this.chunks.getWorldId();
     const prevHp = this.player.hp;
     const prevShield = this.player.shieldHp;
@@ -1535,15 +1891,9 @@ export class GameEngine {
     if (this.gameState !== 'playing' || this.player.hp <= 0) return;
 
     if (clientX !== undefined && clientY !== undefined) {
-      const rect = this.mainCanvas.getBoundingClientRect();
-      const worldX = (clientX - rect.left) / this.camera.zoom + this.camera.x;
-      const worldY = (clientY - rect.top) / this.camera.zoom + this.camera.y;
-      const dx = worldX - this.player.x;
-      const dy = worldY - (this.player.y - 6);
-      if (Math.hypot(dx, dy) > 4) {
-        this.pendingAimAngle = Math.atan2(dy, dx);
-        this.player.facing = resolveFacingDirection(dx, dy, this.player.facing);
-      }
+      this.pendingAimAngle = this.resolveAimAngle(clientX, clientY);
+    } else if (this.hasMouseAim) {
+      this.pendingAimAngle = this.resolveAimAngle();
     } else {
       this.pendingAimAngle = null;
     }
@@ -1561,13 +1911,143 @@ export class GameEngine {
       this.runGateSalt
     );
     if (!gate) return false;
-    this.enterSeasonalGate(gate.targetWorld);
+    this.enterPortalGate(gate);
     return true;
+  }
+
+  enterPortalGate(gate: PortalGate): void {
+    if (gate.kind === 'quest') {
+      this.enterQuestWorld();
+      return;
+    }
+    if (gate.kind === 'return') {
+      this.exitQuestWorld();
+      return;
+    }
+    this.enterSeasonalGate(gate.targetWorld as SeasonWorldId);
+  }
+
+  enterQuestWorld(): void {
+    const currentWorld = this.chunks.getWorldId();
+    if (currentWorld === 'quest') return;
+
+    this.questReturnPose = {
+      worldId: currentWorld,
+      x: this.player.x,
+      y: this.player.y,
+      facing: this.player.facing,
+    };
+    this.savedPoses.set(currentWorld, {
+      x: this.player.x,
+      y: this.player.y,
+      facing: this.player.facing,
+    });
+
+    this.chunks.switchWorld('quest', this.chunks.getSeed());
+    const spawn = this.chunks.getSpawnPoint();
+    this.player.x = spawn.x;
+    this.player.y = spawn.y;
+    this.player.facing = 'down';
+    this.player.isMoving = false;
+    this.player.walkPhase = 0;
+
+    this.gateCooldownTimer = 1.0;
+    this.gateTransitionTimer = 2.4;
+    this.gateTransitionLabel = WORLD_META.quest.name;
+
+    this.chunks.updateAroundPosition(this.player.x, this.player.y);
+    this.particles.clear();
+    this.particles.spawnBurst(
+      this.player.x,
+      this.player.y - 6,
+      WORLD_META.quest.accent,
+      20
+    );
+    this.combatFx.clear();
+    this.skillRuntime.clear();
+    this.remoteSlashes = [];
+    this.minimap.invalidate();
+    snapCameraToTarget(this.camera, this.player.x, this.player.y);
+    this.sound.playSkillCast('storm');
+
+    if (this.mpMode === 'solo') {
+      this.soloQuestSession = new QuestSession();
+      const spawned = this.soloQuestSession.startQuest(
+        0,
+        this.player.level,
+        this.chunks,
+        1
+      );
+      for (let i = 0; i < spawned.length; i++) {
+        this.chunks.monsters.push(spawned[i]);
+      }
+      this.mpQuestState = null;
+    } else {
+      this.soloQuestSession = null;
+      this.mpQuestState = null;
+      this.sendPlayerSyncNow();
+    }
+
+    this.saveProgress();
+    this.emitHudSnapshot(true);
+  }
+
+  exitQuestWorld(): void {
+    if (this.chunks.getWorldId() !== 'quest') return;
+    const ret = this.questReturnPose ?? {
+      worldId: 'spring' as SeasonWorldId,
+      x: 0,
+      y: 0,
+      facing: 'down' as CardinalDirection,
+    };
+    this.questReturnPose = null;
+    this.soloQuestSession = null;
+    this.mpQuestState = null;
+
+    this.chunks.switchWorld(ret.worldId, this.chunks.getSeed());
+    const fallbackSpawn = this.chunks.getSpawnPoint();
+    this.player.x = ret.x !== 0 || ret.y !== 0 ? ret.x : fallbackSpawn.x;
+    this.player.y = ret.x !== 0 || ret.y !== 0 ? ret.y : fallbackSpawn.y;
+    this.player.facing = ret.facing;
+    this.player.isMoving = false;
+    this.player.walkPhase = 0;
+
+    this.gateCooldownTimer = 1.4;
+    this.gateTransitionTimer = 2.2;
+    this.gateTransitionLabel = WORLD_META[ret.worldId].name;
+
+    this.chunks.updateAroundPosition(this.player.x, this.player.y);
+    this.particles.clear();
+    this.particles.spawnBurst(
+      this.player.x,
+      this.player.y - 6,
+      WORLD_META[ret.worldId].accent,
+      18
+    );
+    this.combatFx.clear();
+    this.skillRuntime.clear();
+    this.remoteSlashes = [];
+    this.minimap.invalidate();
+    snapCameraToTarget(this.camera, this.player.x, this.player.y);
+    this.sound.playSkillCast(ret.worldId);
+    this.saveProgress();
+    this.sendPlayerSyncNow();
+    this.emitHudSnapshot(true);
+  }
+
+  joinTeammatesInQuest(): void {
+    if (this.mpMode !== 'multiplayer' || this.gameState !== 'playing') return;
+    if (this.chunks.getWorldId() === 'quest') return;
+    this.enterQuestWorld();
   }
 
   enterSeasonalGate(targetWorld: SeasonWorldId): void {
     const currentWorld = this.chunks.getWorldId();
     if (currentWorld === targetWorld) return;
+
+    this.questReturnPose = null;
+    this.soloQuestSession = null;
+    this.mpQuestState = null;
 
     this.chunks.switchWorld(targetWorld, this.chunks.getSeed());
     const spawn = this.chunks.getSpawnPoint();
@@ -1604,11 +2084,16 @@ export class GameEngine {
     const currentWorld = this.chunks.getWorldId();
     if (currentWorld === nextWorldId) return;
 
-    this.savedPoses.set(currentWorld, {
-      x: this.player.x,
-      y: this.player.y,
-      facing: this.player.facing,
-    });
+    if (currentWorld !== 'quest') {
+      this.savedPoses.set(currentWorld, {
+        x: this.player.x,
+        y: this.player.y,
+        facing: this.player.facing,
+      });
+    }
+    this.questReturnPose = null;
+    this.soloQuestSession = null;
+    this.mpQuestState = null;
 
     this.chunks.switchWorld(nextWorldId, this.chunks.getSeed());
     const saved = this.savedPoses.get(nextWorldId);
@@ -1834,6 +2319,13 @@ export class GameEngine {
   }
 
   approachEyeOfStorm(): void {
+    if (this.chunks.getWorldId() === 'quest') {
+      const targetWorld = this.questReturnPose?.worldId ?? 'spring';
+      this.questReturnPose = null;
+      this.soloQuestSession = null;
+      this.mpQuestState = null;
+      this.chunks.switchWorld(targetWorld, this.chunks.getSeed());
+    }
     this.teleportToTile(EYE_OF_STORM_APPROACH_TILE_X, EYE_OF_STORM_APPROACH_TILE_Y);
   }
 
@@ -1968,7 +2460,9 @@ export class GameEngine {
 
     const curTileX = Math.floor(this.player.x / this.chunks.tileSize);
     const curTileY = Math.floor(this.player.y / this.chunks.tileSize);
-    const nowInEye = isInsideEyeOfStormZone(curTileX, curTileY);
+    const nowInEye =
+      this.chunks.getWorldId() !== 'quest' &&
+      isInsideEyeOfStormZone(curTileX, curTileY);
     if (nowInEye && !this.wasInEyeOfStorm) {
       this.eyeBannerTimer = 3.6;
       this.triggerEyeOfStormEvent();
@@ -1986,7 +2480,7 @@ export class GameEngine {
         this.runGateSalt
       );
       if (triggeredGate) {
-        this.enterSeasonalGate(triggeredGate.targetWorld);
+        this.enterPortalGate(triggeredGate);
         return;
       }
     }
@@ -2027,6 +2521,22 @@ export class GameEngine {
     this.chunks.updateAroundPosition(this.player.x, this.player.y);
 
     if (this.mpMode === 'solo') {
+      if (this.chunks.getWorldId() === 'quest' && this.soloQuestSession) {
+        const nextWave = this.soloQuestSession.tick(
+          dt,
+          this.player.level,
+          this.chunks,
+          1
+        );
+        if (nextWave) {
+          for (let i = 0; i < nextWave.length; i++) {
+            this.chunks.monsters.push(nextWave[i]);
+            this.particles.spawnBurst(nextWave[i].x, nextWave[i].y - 6, '#42f59e', 8);
+          }
+          this.emitHudSnapshot(true);
+        }
+      }
+
       const respawned = this.chunks.updateMonsterRespawns(
         dt,
         this.player.x,
@@ -2171,6 +2681,13 @@ export class GameEngine {
   }
 
   private render(): void {
+    const mouseAimWorld =
+      this.gameState === 'playing' &&
+      !this.collectionOpen &&
+      !this.levelUpChoiceOpen
+        ? this.getMouseWorldPosition()
+        : null;
+
     this.renderer.render(
       this.mainCtx,
       this.cssWidth,
@@ -2184,7 +2701,8 @@ export class GameEngine {
       this.skillRuntime,
       this.stormRevealed,
       this.mpMode === 'multiplayer' ? this.remotePlayers : [],
-      this.mpMode === 'multiplayer' ? this.remoteSlashes : []
+      this.mpMode === 'multiplayer' ? this.remoteSlashes : [],
+      mouseAimWorld
     );
 
     if (this.minimapCtx && this.gameState !== 'title') {
@@ -2240,7 +2758,8 @@ export class GameEngine {
       .map((id) => `${id}:${getSkillLevel(this.skillLevels, id)}`)
       .join(',');
 
-    const inEyeOfStorm = isInsideEyeOfStormZone(tileX, tileY);
+    const inEyeOfStorm =
+      worldId !== 'quest' && isInsideEyeOfStormZone(tileX, tileY);
     const compass = getEyeOfStormCompassDirection(tileX, tileY);
     const overlord = inEyeOfStorm
       ? this.chunks.monsters.find((m) => !m.dead && m.species === 'storm_overlord')
@@ -2257,13 +2776,31 @@ export class GameEngine {
         : null;
     const eyeBannerActive = inEyeOfStorm && this.eyeBannerTimer > 0;
 
+    const questHud: QuestHudState | null =
+      worldId === 'quest'
+        ? this.mpMode === 'multiplayer'
+          ? this.mpQuestState
+          : (this.soloQuestSession?.toHudState(1) ?? null)
+        : null;
+
+    const myId = this.mpPlayerId;
+    const teammatesInQuestCount =
+      this.mpMode === 'multiplayer'
+        ? this.mpRoomPlayers.filter(
+            (p) => p.id !== myId && p.worldId === 'quest'
+          ).length
+        : 0;
+
     const mpPlayersKey = this.mpRoomPlayers
       .map((p) => `${p.id}:${p.worldId}:${p.hp}:${p.level}:${p.dead}`)
       .join(',');
     const mpAlliancesKey = this.mpAlliances.map((a) => a.join(':')).join(',');
     const mpKey = `${this.mpMode}|${this.mpStatus}|${this.mpError ?? ''}|${this.mpRoomCode ?? ''}|${this.mpPlayerId ?? ''}|${this.mpHostId ?? ''}|${this.mpPlayerName}|${mpPlayersKey}|${mpAlliancesKey}|${this.mpPendingRequests.length}|${this.mpNotices.map((n) => n.id).join(',')}`;
+    const questKey = questHud
+      ? `${questHud.questId}:${questHud.wave}:${questHud.kills}:${questHud.completed}:${questHud.coOpCount}`
+      : '';
 
-    const key = `${this.gameState}|${this.player.gender}|${worldId}|${biome}|${tileX}|${tileY}|${chunkX}|${chunkY}|${loadedChunks}|${hp}|${this.player.maxHp}|${this.player.level}|${this.player.levelPoints}|${this.player.powerPoints}|${this.player.kills}|${atk}|${this.levelUpBannerLevel ?? 0}|${this.levelUpBannerSkill ?? ''}|${muted}|${this.player.facing}|${this.player.isMoving}|${inCombat}|${shieldHp}|${this.stormRevealed}|${nearbyGate?.targetWorld ?? ''}|${this.gateTransitionLabel ?? ''}|${this.pendingSkillChoices}|${unlockKey}|${levelKey}|${cdKey}|${inEyeOfStorm}|${compass.distanceTiles}|${compass.arrow}|${eyeOfStormBoss?.hp ?? -1}|${eyeBannerActive}|${mpKey}`;
+    const key = `${this.gameState}|${this.player.gender}|${worldId}|${biome}|${tileX}|${tileY}|${chunkX}|${chunkY}|${loadedChunks}|${hp}|${this.player.maxHp}|${this.player.level}|${this.player.levelPoints}|${this.player.powerPoints}|${this.player.kills}|${atk}|${this.levelUpBannerLevel ?? 0}|${this.levelUpBannerSkill ?? ''}|${muted}|${this.player.facing}|${this.player.isMoving}|${inCombat}|${shieldHp}|${this.stormRevealed}|${nearbyGate?.kind ?? ''}:${nearbyGate?.targetWorld ?? ''}|${this.gateTransitionLabel ?? ''}|${this.pendingSkillChoices}|${unlockKey}|${levelKey}|${cdKey}|${inEyeOfStorm}|${compass.distanceTiles}|${compass.arrow}|${eyeOfStormBoss?.hp ?? -1}|${eyeBannerActive}|${questKey}|${teammatesInQuestCount}|${mpKey}`;
 
     if (!force && key === this.lastSnapshotKey) return;
     this.lastSnapshotKey = key;
@@ -2273,7 +2810,6 @@ export class GameEngine {
       cooldownSnapshot[id] = Number(rem.toFixed(1));
     }
 
-    const myId = this.mpPlayerId;
     const roomPlayersHud = this.mpRoomPlayers.map((p) => ({
       id: p.id,
       name: p.name,
@@ -2296,7 +2832,12 @@ export class GameEngine {
       gender: this.player.gender,
       worldId,
       worldLabel: WORLD_META[worldId].name,
-      biomeLabel: inEyeOfStorm ? 'Mắt Bão' : BIOME_LABELS[biome],
+      biomeLabel:
+        worldId === 'quest'
+          ? 'Thánh Địa'
+          : inEyeOfStorm
+          ? 'Mắt Bão'
+          : BIOME_LABELS[biome],
       tileX,
       tileY,
       chunkX,
@@ -2333,6 +2874,7 @@ export class GameEngine {
       shieldHp,
       nearbyGate: nearbyGate
         ? {
+            kind: nearbyGate.kind,
             targetWorld: nearbyGate.targetWorld,
             label: nearbyGate.label,
             targetWorldName: nearbyGate.targetWorldName,
@@ -2342,6 +2884,8 @@ export class GameEngine {
       gateTransitionLabel: eyeBannerActive
         ? 'Mắt Bão (10k, 10k) · Thống Lĩnh Thức Tỉnh'
         : this.gateTransitionLabel,
+      quest: questHud,
+      teammatesInQuestCount,
       inEyeOfStorm,
       eyeOfStormDistanceTiles: compass.distanceTiles,
       eyeOfStormDirection: compass.arrow,

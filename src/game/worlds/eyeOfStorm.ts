@@ -186,7 +186,7 @@ export function isChunkInsideEyeOfStormArena(cx: number, cy: number): boolean {
 export interface EyeBossSpawnSpec {
   id: string;
   species: 'storm_overlord' | 'yeti_brute' | 'oasis_golem' | 'bark_treant' | 'frost_wolf';
-  tier: 'overlord' | 'extreme' | 'very_high' | 'high';
+  tier: 'overlord' | 'calamity' | 'mythic' | 'extreme' | 'very_high';
   tileX: number;
   tileY: number;
 }
@@ -202,28 +202,28 @@ export const EYE_OF_STORM_BOSS_ROSTER: readonly EyeBossSpawnSpec[] = [
   {
     id: 'eye_storm_guard_nw',
     species: 'yeti_brute',
-    tier: 'very_high',
+    tier: 'mythic',
     tileX: EYE_OF_STORM_TILE_X - 5,
     tileY: EYE_OF_STORM_TILE_Y - 5,
   },
   {
     id: 'eye_storm_guard_ne',
     species: 'oasis_golem',
-    tier: 'very_high',
+    tier: 'mythic',
     tileX: EYE_OF_STORM_TILE_X + 5,
     tileY: EYE_OF_STORM_TILE_Y - 5,
   },
   {
     id: 'eye_storm_guard_sw',
     species: 'bark_treant',
-    tier: 'high',
+    tier: 'extreme',
     tileX: EYE_OF_STORM_TILE_X - 5,
     tileY: EYE_OF_STORM_TILE_Y + 5,
   },
   {
     id: 'eye_storm_guard_se',
     species: 'frost_wolf',
-    tier: 'extreme',
+    tier: 'calamity',
     tileX: EYE_OF_STORM_TILE_X + 5,
     tileY: EYE_OF_STORM_TILE_Y + 5,
   },

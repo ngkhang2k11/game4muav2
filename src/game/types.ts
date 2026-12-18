@@ -6,6 +6,8 @@ export type PlayerGender = 'male' | 'female';
 
 export type SeasonWorldId = 'spring' | 'summer' | 'autumn' | 'winter';
 
+export type WorldId = SeasonWorldId | 'quest';
+
 export type BiomeKind = 'plains' | 'forest' | 'water' | 'special';
 
 export type MonsterTierId =
@@ -16,6 +18,8 @@ export type MonsterTierId =
   | 'high'
   | 'very_high'
   | 'extreme'
+  | 'mythic'
+  | 'calamity'
   | 'overlord';
 
 export type MonsterBehaviorType =
@@ -59,7 +63,7 @@ export type MonsterSkillKind = 'none' | 'barrage' | 'nova' | 'shockwave' | 'rall
 
 export interface MonsterTierSpec {
   id: MonsterTierId;
-  rank: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
+  rank: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
   roman: string;
   label: string;
   color: string;
@@ -91,8 +95,8 @@ export interface MonsterEntity {
   id: string;
   species: MonsterSpeciesId;
   tier: MonsterTierId;
-  tierRank: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
-  worldId: SeasonWorldId;
+  tierRank: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10;
+  worldId: WorldId;
   behavior: MonsterBehaviorType;
   x: number;
   y: number;
@@ -322,7 +326,7 @@ export interface RemotePlayerView {
   id: string;
   name: string;
   gender: PlayerGender;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   x: number;
   y: number;
   targetX: number;
@@ -358,7 +362,7 @@ export interface MultiplayerRoomPlayerHud {
   id: string;
   name: string;
   gender: PlayerGender;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   hp: number;
   maxHp: number;
   shieldHp: number;
@@ -398,10 +402,23 @@ export interface MultiplayerHudState {
   notices: MultiplayerNoticeHud[];
 }
 
+export interface QuestHudState {
+  questId: string;
+  title: string;
+  objective: string;
+  wave: number;
+  maxWaves: number;
+  kills: number;
+  targetKills: number;
+  rewardPowerPoints: number;
+  completed: boolean;
+  coOpCount: number;
+}
+
 export interface HudSnapshot {
   gameState: GameState;
   gender: PlayerGender;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   worldLabel: string;
   biomeLabel: string;
   tileX: number;
@@ -439,12 +456,15 @@ export interface HudSnapshot {
   skillCooldowns: Record<string, number>;
   shieldHp: number;
   nearbyGate: {
-    targetWorld: SeasonWorldId;
+    kind: 'seasonal' | 'quest' | 'return';
+    targetWorld: WorldId;
     label: string;
     targetWorldName: string;
     accent: string;
   } | null;
   gateTransitionLabel: string | null;
+  quest: QuestHudState | null;
+  teammatesInQuestCount: number;
   inEyeOfStorm: boolean;
   eyeOfStormDistanceTiles: number;
   eyeOfStormDirection: string;

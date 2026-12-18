@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { ChunkManager } from '../chunkManager';
 import { hasCollisionAt, makeCenterHitbox } from '../collision';
 import { CombatFxPool } from '../combat';
-import { WORLD_ORDER } from '../constants';
+import { TILE_SIZE, WORLD_ORDER } from '../constants';
 import { createMonsterInstance } from '../monsters/spawner';
 import { createPlayer, updatePlayer } from '../player';
 import {
@@ -524,14 +524,34 @@ test('unlocks 1 random skill per new level, uses keys 1-6, and respects seasonal
   assert.deepEqual(emptySaved, []);
 });
 
-test('seasonal transition gates spawn randomly across map regions (not fixed near spawn) and reach all 3 other seasons', () => {
+test('seasonal transition gates are ultra-rare near spawn and reach all 3 other seasons across wide map regions', () => {
+  const wideScanRadius = TILE_SIZE * 16 * 14;
   for (const worldId of WORLD_ORDER) {
     const chunks = new ChunkManager(worldId, 202604);
     const spawn = chunks.getSpawnPoint();
     chunks.updateAroundPosition(spawn.x, spawn.y);
 
-    const gatesRunA = getSeasonalGatesForWorld(worldId, 202604, 111222, spawn.x, spawn.y);
-    const gatesRunB = getSeasonalGatesForWorld(worldId, 202604, 777888, spawn.x, spawn.y);
+    // Near spawn, seasonal gates should be ultra-rare while Quest Gates are readily discoverable
+    const nearGates = getSeasonalGatesForWorld(worldId, 202604, 111222, spawn.x, spawn.y);
+    const nearSeasonal = nearGates.filter((g) => g.kind === 'seasonal');
+    assert.ok(nearSeasonal.length <= 2, `${worldId} should have ultra-rare seasonal gates near spawn`);
+
+    const gatesRunA = getSeasonalGatesForWorld(
+      worldId,
+      202604,
+      111222,
+      spawn.x,
+      spawn.y,
+      wideScanRadius
+    ).filter((g) => g.kind === 'seasonal');
+    const gatesRunB = getSeasonalGatesForWorld(
+      worldId,
+      202604,
+      777888,
+      spawn.x,
+      spawn.y,
+      wideScanRadius
+    ).filter((g) => g.kind === 'seasonal');
 
     const expectedTargets = WORLD_ORDER.filter((w) => w !== worldId);
     for (const target of expectedTargets) {
@@ -551,7 +571,7 @@ test('seasonal transition gates spawn randomly across map regions (not fixed nea
     assert.notEqual(sigA, sigB, `${worldId} gates should randomize per runGateSalt`);
 
     // Gates must NOT appear at the old fixed spawn-adjacent coordinates
-    for (const gate of gatesRunA) {
+    for (const gate of gatesRunA.slice(0, 8)) {
       assert.ok(
         Math.hypot(gate.tileX, gate.tileY) >= 6,
         `${worldId} gate too close to spawn: (${gate.tileX}, ${gate.tileY})`

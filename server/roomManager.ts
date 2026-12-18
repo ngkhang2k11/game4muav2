@@ -1,6 +1,7 @@
 import { ChunkManager } from '../src/game/chunkManager.ts';
 import { hasCollisionAt } from '../src/game/collision.ts';
 import {
+  ALL_WORLD_IDS,
   DEFAULT_WORLD_SEED,
   PLAYER_BASE_DAMAGE,
   PLAYER_HITBOX_WIDTH,
@@ -12,12 +13,14 @@ import { normalizeVector } from '../src/game/math.ts';
 import { updateMonsters } from '../src/game/monsters/ai.ts';
 import { createPlayer } from '../src/game/player.ts';
 import { computeMonsterPowerReward } from '../src/game/progression.ts';
+import { QuestSession } from '../src/game/quest/questSystem.ts';
 import type {
   CardinalDirection,
   MonsterEntity,
   PlayerGender,
   PlayerState,
   SeasonWorldId,
+  WorldId,
 } from '../src/game/types.ts';
 import { isEyeOfStormBossId } from '../src/game/worlds/eyeOfStorm.ts';
 import { createRandomGateSalt } from '../src/game/worlds/gates.ts';
@@ -56,7 +59,7 @@ interface ServerPlayer {
   ws: RoomSocket;
   name: string;
   gender: PlayerGender;
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   x: number;
   y: number;
   facing: CardinalDirection;
@@ -97,9 +100,11 @@ interface GameRoom {
   players: Map<string, ServerPlayer>;
   alliances: Map<string, [string, string]>;
   pendingRequests: AllianceRequest[];
-  worlds: Map<SeasonWorldId, ChunkManager>;
+  worlds: Map<WorldId, ChunkManager>;
   monsterDamage: Map<string, Map<string, number>>;
-  projectilesByWorld: Map<SeasonWorldId, ServerMonsterProjectile[]>;
+  projectilesByWorld: Map<WorldId, ServerMonsterProjectile[]>;
+  questSession: QuestSession;
+  questStarted: boolean;
 }
 
 interface SocketMeta {
@@ -122,8 +127,12 @@ function normalizeRoomCode(raw: string): string {
     .slice(0, 8);
 }
 
-function isValidWorldId(w: unknown): w is SeasonWorldId {
+function isValidSeasonWorldId(w: unknown): w is SeasonWorldId {
   return typeof w === 'string' && (WORLD_ORDER as readonly string[]).includes(w);
+}
+
+function isValidWorldId(w: unknown): w is WorldId {
+  return typeof w === 'string' && (ALL_WORLD_IDS as readonly string[]).includes(w);
 }
 
 function isValidGender(g: unknown): g is PlayerGender {
@@ -237,7 +246,7 @@ export class MultiplayerRoomManager {
 
   private broadcastWorld(
     room: GameRoom,
-    worldId: SeasonWorldId,
+    worldId: WorldId,
     msg: ServerToClientMessage,
     excludeId?: string
   ): void {
@@ -251,10 +260,7 @@ export class MultiplayerRoomManager {
     }
   }
 
-  private getOrCreateWorldChunks(
-    room: GameRoom,
-    worldId: SeasonWorldId
-  ): ChunkManager {
+  private getOrCreateWorldChunks(room: GameRoom, worldId: WorldId): ChunkManager {
     let chunks = room.worlds.get(worldId);
     if (!chunks) {
       chunks = new ChunkManager(worldId, room.seed);
@@ -262,6 +268,48 @@ export class MultiplayerRoomManager {
       const spawn = chunks.getSpawnPoint();
       chunks.updateAroundPosition(spawn.x, spawn.y);
       room.worlds.set(worldId, chunks);
+    }
+    return chunks;
+  }
+
+  private getPlayersInQuest(room: GameRoom): ServerPlayer[] {
+    const list: ServerPlayer[] = [];
+    for (const p of room.players.values()) {
+      if (p.worldId === 'quest') list.push(p);
+    }
+    return list;
+  }
+
+  private getQuestAverageLevel(playersInQuest: readonly ServerPlayer[]): number {
+    if (playersInQuest.length === 0) return 1;
+    let sum = 0;
+    for (let i = 0; i < playersInQuest.length; i++) {
+      sum += playersInQuest[i].level;
+    }
+    return Math.max(1, Math.round(sum / playersInQuest.length));
+  }
+
+  private ensureQuestWorldActive(room: GameRoom): ChunkManager {
+    const chunks = this.getOrCreateWorldChunks(room, 'quest');
+    const playersInQuest = this.getPlayersInQuest(room);
+    if (
+      playersInQuest.length > 0 &&
+      (!room.questStarted ||
+        (chunks.monsters.length === 0 &&
+          !room.questSession.completed &&
+          room.questSession.activeMonsterIds.size === 0))
+    ) {
+      room.questStarted = true;
+      const avgLevel = this.getQuestAverageLevel(playersInQuest);
+      const spawned = room.questSession.startQuest(
+        room.questSession.cycle,
+        avgLevel,
+        chunks,
+        playersInQuest.length
+      );
+      for (let i = 0; i < spawned.length; i++) {
+        chunks.monsters.push(spawned[i]);
+      }
     }
     return chunks;
   }
@@ -355,6 +403,9 @@ export class MultiplayerRoomManager {
       case 'party:teleport':
         this.handlePartyTeleport(ws, msg);
         break;
+      case 'quest:join_teammates':
+        this.handleJoinTeammatesQuest(ws);
+        break;
     }
   }
 
@@ -368,7 +419,7 @@ export class MultiplayerRoomManager {
       this.leaveRoom(ws);
     }
 
-    const worldId: SeasonWorldId = isValidWorldId(msg.worldId)
+    const worldId: SeasonWorldId = isValidSeasonWorldId(msg.worldId)
       ? msg.worldId
       : 'spring';
     const gender: PlayerGender = isValidGender(msg.gender) ? msg.gender : 'male';
@@ -391,6 +442,8 @@ export class MultiplayerRoomManager {
       worlds: new Map(),
       monsterDamage: new Map(),
       projectilesByWorld: new Map(),
+      questSession: new QuestSession(),
+      questStarted: false,
     };
 
     const chunks = this.getOrCreateWorldChunks(room, worldId);
@@ -516,6 +569,7 @@ export class MultiplayerRoomManager {
 
     const allPlayers = Array.from(room.players.values()).map(toPlayerSummary);
     const alliances = Array.from(room.alliances.values());
+    const questPlayers = this.getPlayersInQuest(room);
 
     this.send(ws, {
       type: 'room:joined',
@@ -529,6 +583,10 @@ export class MultiplayerRoomManager {
       alliances,
       pendingRequests: room.pendingRequests,
       monsters: chunks.monsters.map(toSyncedMonster),
+      quest:
+        startWorld === 'quest'
+          ? room.questSession.toHudState(questPlayers.length)
+          : null,
     });
 
     this.broadcastRoomState(room);
@@ -633,7 +691,19 @@ export class MultiplayerRoomManager {
     }
 
     if (prevWorld !== player.worldId) {
-      this.getOrCreateWorldChunks(room, player.worldId);
+      if (player.worldId === 'quest') {
+        const qChunks = this.ensureQuestWorldActive(room);
+        const qPlayers = this.getPlayersInQuest(room);
+        this.send(ws, {
+          type: 'world:snapshot',
+          worldId: 'quest',
+          players: qPlayers.map(toPlayerSummary),
+          monsters: qChunks.monsters.map(toSyncedMonster),
+          quest: room.questSession.toHudState(qPlayers.length),
+        });
+      } else {
+        this.getOrCreateWorldChunks(room, player.worldId);
+      }
       this.broadcastRoomState(room);
     }
   }
@@ -718,7 +788,7 @@ export class MultiplayerRoomManager {
     const monster = chunks.monsters.find((m) => m.id === msg.monsterId);
     if (!monster || monster.dead || monster.rewardClaimed) return;
 
-    const maxAllowedDamage = Math.max(180, player.attackDamage * 18);
+    const maxAllowedDamage = Math.max(500, player.attackDamage * 40);
     const dmg = Math.max(
       1,
       Math.min(maxAllowedDamage, Math.round(Number(msg.damage) || 1))
@@ -734,7 +804,7 @@ export class MultiplayerRoomManager {
         Math.min(6, msg.slowDuration)
       );
     }
-    if (msg.stunDuration && monster.tierRank < 7) {
+    if (msg.stunDuration && monster.tierRank < 8) {
       const stunScale = monster.tierRank >= 5 ? 0.5 : 1;
       monster.stunTimer = Math.max(
         monster.stunTimer,
@@ -814,6 +884,47 @@ export class MultiplayerRoomManager {
         killerName: player.name,
         rewards,
       });
+
+      if (msg.worldId === 'quest') {
+        const playersInQuest = this.getPlayersInQuest(room);
+        const avgLevel = this.getQuestAverageLevel(playersInQuest);
+        const outcome = room.questSession.onMonsterKilled(
+          monster.id,
+          avgLevel,
+          chunks
+        );
+        for (let i = 0; i < outcome.newMonsters.length; i++) {
+          chunks.monsters.push(outcome.newMonsters[i]);
+        }
+        if (outcome.waveAdvanced) {
+          this.broadcastWorld(room, 'quest', {
+            type: 'alliance:notice',
+            text: `Nhiệm vụ: Làn sóng ${room.questSession.wave}/${room.questSession.trial.waves.length} xuất hiện!`,
+            kind: 'ally',
+          });
+        } else if (outcome.questCompleted) {
+          const rewardsByPlayer: Record<string, number> = {};
+          for (let i = 0; i < playersInQuest.length; i++) {
+            const qp = playersInQuest[i];
+            rewardsByPlayer[qp.id] = outcome.rewardPowerPoints;
+            if (!qp.dead) {
+              qp.hp = qp.maxHp;
+            }
+          }
+          this.broadcastWorld(room, 'quest', {
+            type: 'quest:completed',
+            questId: room.questSession.trial.id,
+            title: outcome.questTitle,
+            rewardPowerPoints: outcome.rewardPowerPoints,
+            rewardsByPlayer,
+          });
+          this.broadcastWorld(room, 'quest', {
+            type: 'alliance:notice',
+            text: `Hoàn thành "${outcome.questTitle}"! Mỗi đồng đội nhận +${outcome.rewardPowerPoints} SM.`,
+            kind: 'ally',
+          });
+        }
+      }
     } else if (
       monster.aiState === 'idle' ||
       monster.aiState === 'patrol' ||
@@ -1065,6 +1176,36 @@ export class MultiplayerRoomManager {
     }
   }
 
+  private handleJoinTeammatesQuest(ws: RoomSocket): void {
+    const ctx = this.getRoomForSocket(ws);
+    if (!ctx) return;
+    const { room, player } = ctx;
+
+    const questChunks = this.ensureQuestWorldActive(room);
+    const spawn = questChunks.getSpawnPoint();
+    player.worldId = 'quest';
+    player.x = spawn.x;
+    player.y = spawn.y;
+    player.invulnTimer = Math.max(player.invulnTimer, 0.8);
+
+    const playersInQuest = this.getPlayersInQuest(room);
+    this.send(ws, {
+      type: 'party:teleport',
+      worldId: 'quest',
+      toX: Math.round(spawn.x),
+      toY: Math.round(spawn.y),
+      fromName: 'Đồng đội',
+    });
+    this.send(ws, {
+      type: 'world:snapshot',
+      worldId: 'quest',
+      players: playersInQuest.map(toPlayerSummary),
+      monsters: questChunks.monsters.map(toSyncedMonster),
+      quest: room.questSession.toHudState(playersInQuest.length),
+    });
+    this.broadcastRoomState(room);
+  }
+
   tick(dt: number): void {
     for (const room of this.rooms.values()) {
       for (const p of room.players.values()) {
@@ -1074,7 +1215,7 @@ export class MultiplayerRoomManager {
         }
       }
 
-      for (const worldId of WORLD_ORDER) {
+      for (const worldId of ALL_WORLD_IDS) {
         const playersInWorld: ServerPlayer[] = [];
         for (const p of room.players.values()) {
           if (p.worldId === worldId) {
@@ -1083,7 +1224,10 @@ export class MultiplayerRoomManager {
         }
         if (playersInWorld.length === 0) continue;
 
-        const chunks = this.getOrCreateWorldChunks(room, worldId);
+        const chunks =
+          worldId === 'quest'
+            ? this.ensureQuestWorldActive(room)
+            : this.getOrCreateWorldChunks(room, worldId);
         chunks.updateAroundPositions(
           playersInWorld.map((p) => ({ x: p.x, y: p.y }))
         );
@@ -1231,6 +1375,21 @@ export class MultiplayerRoomManager {
           }
         }
 
+        if (worldId === 'quest') {
+          const avgLevel = this.getQuestAverageLevel(playersInWorld);
+          const nextWave = room.questSession.tick(
+            dt,
+            avgLevel,
+            chunks,
+            playersInWorld.length
+          );
+          if (nextWave) {
+            for (let i = 0; i < nextWave.length; i++) {
+              chunks.monsters.push(nextWave[i]);
+            }
+          }
+        }
+
         // Broadcast world snapshot to players in this world
         const playerSummaries = playersInWorld.map(toPlayerSummary);
         const syncedMonsters = chunks.monsters.map(toSyncedMonster);
@@ -1239,6 +1398,9 @@ export class MultiplayerRoomManager {
           worldId,
           players: playerSummaries,
           monsters: syncedMonsters,
+          ...(worldId === 'quest'
+            ? { quest: room.questSession.toHudState(playersInWorld.length) }
+            : {}),
         });
       }
     }

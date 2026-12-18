@@ -1,4 +1,4 @@
-import type { BiomeKind, SeasonWorldId, TileType } from './types.ts';
+import type { BiomeKind, SeasonWorldId, TileType, WorldId } from './types.ts';
 
 export const TILE_SIZE = 32;
 export const CHUNK_TILES = 16; // 16x16 tiles per chunk
@@ -36,8 +36,16 @@ export const WORLD_ORDER: readonly SeasonWorldId[] = [
   'winter',
 ];
 
+export const ALL_WORLD_IDS: readonly WorldId[] = [
+  'spring',
+  'summer',
+  'autumn',
+  'winter',
+  'quest',
+];
+
 export const WORLD_META: Record<
-  SeasonWorldId,
+  WorldId,
   {
     name: string;
     shortName: string;
@@ -78,6 +86,14 @@ export const WORLD_META: Record<
     accent: '#7cc4eb',
     bgColor: '#1f2d38',
     seedOffset: 404,
+  },
+  quest: {
+    name: 'Thế Giới Nhiệm Vụ',
+    shortName: 'Nhiệm Vụ',
+    subtitle: 'Thánh địa thử thách & săn thưởng đồng đội',
+    accent: '#42f59e',
+    bgColor: '#17282b',
+    seedOffset: 707,
   },
 };
 

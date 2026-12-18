@@ -23,7 +23,7 @@ import firebaseConfig from '../firebase-applet-config.json';
 export function isRestrictedInAppWebView(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
-  return /Zalo|FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|BytedanceWebview|TikTok|;\s*wv\)/i.test(
+  return /Zalo|ZaloTheme|FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|BytedanceWebview|TikTok|;\s*wv\)/i.test(
     ua
   );
 }
@@ -53,11 +53,13 @@ function initDb(): Firestore {
 function initAuth(): Auth {
   try {
     return initializeAuth(app, {
-      persistence: [
-        browserLocalPersistence,
-        browserSessionPersistence,
-        inMemoryPersistence,
-      ],
+      persistence: isRestrictedInAppWebView()
+        ? [inMemoryPersistence]
+        : [
+            browserLocalPersistence,
+            browserSessionPersistence,
+            inMemoryPersistence,
+          ],
     });
   } catch {
     return getAuth(app);
@@ -157,14 +159,44 @@ function waitForInitialAuth(): Promise<User | null> {
   });
 }
 
+function withAuthTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export async function ensureFirebaseSignedIn(): Promise<User> {
   const existingUser = await waitForInitialAuth();
   if (existingUser) {
     return existingUser;
   }
 
+  const timeoutMsg = formatWebViewHint(
+    'Quá thời gian khởi tạo phiên kết nối phòng trực tuyến.'
+  );
+
   try {
-    const result = await signInAnonymously(auth);
+    const result = await withAuthTimeout(
+      signInAnonymously(auth),
+      6500,
+      timeoutMsg
+    );
     if (!result.user) {
       throw new Error(formatWebViewHint('Không thể khởi tạo phiên kết nối phòng.'));
     }
@@ -185,8 +217,16 @@ export async function ensureFirebaseSignedIn(): Promise<User> {
 
     // Retry once using pure in-memory persistence when WebView blocks localStorage/cookies
     try {
-      await setPersistence(auth, inMemoryPersistence);
-      const retryResult = await signInAnonymously(auth);
+      await withAuthTimeout(
+        setPersistence(auth, inMemoryPersistence),
+        2000,
+        timeoutMsg
+      );
+      const retryResult = await withAuthTimeout(
+        signInAnonymously(auth),
+        5000,
+        timeoutMsg
+      );
       if (retryResult.user) {
         return retryResult.user;
       }

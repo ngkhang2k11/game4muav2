@@ -6,6 +6,7 @@ import type {
   MonsterSpeciesId,
   MonsterTierId,
   SeasonWorldId,
+  WorldId,
   WorldQueryProvider,
 } from '../types.ts';
 import {
@@ -21,9 +22,9 @@ import {
 } from '../worlds/eyeOfStorm.ts';
 
 /**
- * Returns normalized spawn probabilities across all 7 monster tiers.
- * Strictly decreasing from Tier I (low) to Tier VII (extreme) at every map depth:
- * P(I) > P(II) > P(III) > P(IV) > P(V) > P(VI) > P(VII) > 0.
+ * Returns normalized spawn probabilities across all 9 wild monster tiers (Lv1-Lv9).
+ * Strictly decreasing from Tier I (low) to Tier IX (calamity) at every map depth:
+ * P(I) > P(II) > ... > P(IX) > 0, with P(X / overlord) = 0 in the wild.
  */
 export function getTierProbabilities(
   cx: number,
@@ -35,13 +36,15 @@ export function getTierProbabilities(
   const depth = eff / 8;
 
   const rawWeights: readonly number[] = [
-    56 - 16 * depth, // low (I):       56.0 -> 40.0
-    24 + 4 * depth,  // low_mid (II):  24.0 -> 28.0
-    11 + 5 * depth,  // mid (III):     11.0 -> 16.0
-    5.2 + 4.3 * depth, // mid_high (IV): 5.2 -> 9.5
-    2.3 + 2.6 * depth, // high (V):      2.3 -> 4.9
-    1.0 + 1.1 * depth, // very_high (VI): 1.0 -> 2.1
-    0.45 + 0.45 * depth, // extreme (VII): 0.45 -> 0.9
+    54 - 16 * depth, // I   low:       54.0 -> 38.0
+    24 + 4 * depth,  // II  low_mid:   24.0 -> 28.0
+    11.5 + 4.5 * depth, // III mid:    11.5 -> 16.0
+    5.5 + 4.0 * depth, // IV mid_high: 5.5 -> 9.5
+    2.6 + 2.4 * depth, // V  high:     2.6 -> 5.0
+    1.3 + 1.2 * depth, // VI very_high: 1.3 -> 2.5
+    0.65 + 0.65 * depth, // VII extreme: 0.65 -> 1.3
+    0.3 + 0.35 * depth, // VIII mythic: 0.30 -> 0.65
+    0.15 + 0.2 * depth, // IX calamity: 0.15 -> 0.35
   ];
 
   const total = rawWeights.reduce((acc, w) => acc + w, 0);
@@ -77,7 +80,7 @@ export function createMonsterInstance(
   id: string,
   speciesId: MonsterSpeciesId,
   tierId: MonsterTierId,
-  worldId: SeasonWorldId,
+  worldId: WorldId,
   x: number,
   y: number
 ): MonsterEntity {
@@ -150,12 +153,16 @@ export function createMonsterInstance(
 export function generateChunkMonsters(
   cx: number,
   cy: number,
-  worldId: SeasonWorldId,
+  worldId: WorldId,
   rawSeed: number,
   world: WorldQueryProvider,
   getBiomeAtTile: (tx: number, ty: number) => string,
   defeatedIds: ReadonlySet<string>
 ): MonsterEntity[] {
+  if (worldId === 'quest') {
+    return [];
+  }
+  const seasonWorldId: SeasonWorldId = worldId;
   const eyeBossSpecs = getEyeOfStormBossSpecsForChunk(cx, cy);
   if (eyeBossSpecs.length > 0 || isChunkInsideEyeOfStormArena(cx, cy)) {
     const bossMonsters: MonsterEntity[] = [];
@@ -197,7 +204,7 @@ export function generateChunkMonsters(
 
   if (targetCount === 0) return [];
 
-  const pool = WORLD_SPECIES_POOL[worldId];
+  const pool = WORLD_SPECIES_POOL[seasonWorldId];
   const monsters: MonsterEntity[] = [];
   const baseTX = cx * CHUNK_TILES;
   const baseTY = cy * CHUNK_TILES;
@@ -266,7 +273,7 @@ export function generateChunkMonsters(
  * rolling a fresh species, fresh tier, and unique ID (`_r{generation}`) so defeated IDs stay retired.
  */
 export function spawnReplacementMonster(params: {
-  worldId: SeasonWorldId;
+  worldId: WorldId;
   cx: number;
   cy: number;
   slot: number;
@@ -289,6 +296,10 @@ export function spawnReplacementMonster(params: {
     avoidX,
     avoidY,
   } = params;
+
+  if (worldId === 'quest') {
+    return null;
+  }
 
   const seed =
     rawSeed +

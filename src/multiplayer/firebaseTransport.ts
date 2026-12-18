@@ -43,7 +43,33 @@ const HOST_RELAY_SNAPSHOT_INTERVAL_MS = 100;
 const HOST_RELAY_CRITICAL_INTERVAL_MS = 25;
 const GUEST_RELAY_SYNC_INTERVAL_MS = 100;
 const GUEST_RELAY_CRITICAL_INTERVAL_MS = 25;
+const FIRESTORE_OP_TIMEOUT_MS = 8000;
+const HEARTBEAT_INTERVAL_MS = 6000;
+const PEER_OFFLINE_TIMEOUT_MS = 20_000;
+const LIVENESS_CHECK_INTERVAL_MS = 3000;
 const DIRECT_RELAY_OFFER_SDP = 'relay-direct-v1';
+
+function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  timeoutMessage: string
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(timeoutMessage));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
 
 function generateRoomCode(): string {
   let code = '';
@@ -303,6 +329,8 @@ interface HostRelayPeerEntry {
   flushing: boolean;
   flushAgain: boolean;
   lastFlushStartAt: number;
+  lastInboundAt: number;
+  lastOutboundAt: number;
   closed: boolean;
 }
 
@@ -347,6 +375,14 @@ export class FirebaseRtcSession {
   private guestRelayFlushing = false;
   private guestRelayFlushAgain = false;
   private guestRelayLastFlushStartAt = 0;
+  private guestRelayLastInboundAt = 0;
+  private guestRelayLastOutboundAt = 0;
+  private guestLastSyncMsg: Extract<
+    ClientToServerMessage,
+    { type: 'player:sync' }
+  > | null = null;
+  private livenessTimerId: number | null = null;
+  private unloadCleanupHandler: (() => void) | null = null;
 
   constructor(callbacks: FirebaseRtcCallbacks) {
     this.callbacks = callbacks;
@@ -418,11 +454,15 @@ export class FirebaseRtcSession {
         : 'spring';
 
     let chosenCode = '';
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       const candidate = generateRoomCode();
       const checkPath = `rooms/${candidate}`;
       try {
-        const snap = await getDoc(doc(db, 'rooms', candidate));
+        const snap = await withTimeout(
+          getDoc(doc(db, 'rooms', candidate)),
+          3500,
+          'Quá thời gian kiểm tra mã phòng.'
+        );
         if (!snap.exists() || snap.data()?.status === 'closed') {
           chosenCode = candidate;
           break;
@@ -454,15 +494,19 @@ export class FirebaseRtcSession {
 
     const roomPath = `rooms/${chosenCode}`;
     try {
-      await setDoc(doc(db, 'rooms', chosenCode), {
-        roomCode: chosenCode,
-        hostUid: user.uid,
-        hostName,
-        worldId,
-        status: 'open',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withTimeout(
+        setDoc(doc(db, 'rooms', chosenCode), {
+          roomCode: chosenCode,
+          hostUid: user.uid,
+          hostName,
+          worldId,
+          status: 'open',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'Quá thời gian tạo phòng trực tuyến.'
+      );
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.CREATE, roomPath);
@@ -519,6 +563,9 @@ export class FirebaseRtcSession {
         this.roomManager.tick(0.05);
       }
     }, 50);
+
+    this.registerUnloadCleanup();
+    this.startHostLivenessMonitor();
 
     const peersPath = `rooms/${chosenCode}/peers`;
     const peersQuery = query(
@@ -767,6 +814,8 @@ export class FirebaseRtcSession {
       flushing: false,
       flushAgain: false,
       lastFlushStartAt: 0,
+      lastInboundAt: Date.now(),
+      lastOutboundAt: Date.now(),
       closed: false,
     };
 
@@ -809,6 +858,7 @@ export class FirebaseRtcSession {
             continue;
           }
           relayPeer.lastProcessedGuestEid = decoded.eid;
+          relayPeer.lastInboundAt = Date.now();
           if (decoded.msg.type === 'player:sync') {
             if (
               Number.isFinite(decoded.msg.x) &&
@@ -855,10 +905,10 @@ export class FirebaseRtcSession {
         monsters: trimmedMonsters,
       };
       const sig = computeSnapshotSignature(compacted);
+      peer.pendingSnapshot = compacted;
       if (sig === peer.lastFlushedSnapshotSig) {
         return;
       }
-      peer.pendingSnapshot = compacted;
       peer.dirtySnapshot = true;
       this.scheduleHostRelayFlush(peer, HOST_RELAY_SNAPSHOT_INTERVAL_MS);
       return;
@@ -992,6 +1042,7 @@ export class FirebaseRtcSession {
           });
           peer.seq = nextSeq;
         }
+        peer.lastOutboundAt = Date.now();
       }
     } catch (err) {
       if (!this.closed && !peer.closed) {
@@ -1131,7 +1182,11 @@ export class FirebaseRtcSession {
     const roomPath = `rooms/${roomCode}`;
     let roomData: Record<string, unknown> | undefined;
     try {
-      const snap = await getDoc(doc(db, 'rooms', roomCode));
+      const snap = await withTimeout(
+        getDoc(doc(db, 'rooms', roomCode)),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'Quá thời gian kiểm tra phòng trực tuyến.'
+      );
       if (!snap.exists()) {
         this.callbacks.onMessage({
           type: 'room:error',
@@ -1181,18 +1236,22 @@ export class FirebaseRtcSession {
     const peerPath = `rooms/${roomCode}/peers/${peerId}`;
 
     try {
-      await setDoc(peerRef, {
-        roomCode,
-        guestUid: user.uid,
-        hostUid,
-        status: 'relay',
-        offerSdp: DIRECT_RELAY_OFFER_SDP,
-        answerSdp: '',
-        guestIce: [],
-        hostIce: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await withTimeout(
+        setDoc(peerRef, {
+          roomCode,
+          guestUid: user.uid,
+          hostUid,
+          status: 'relay',
+          offerSdp: DIRECT_RELAY_OFFER_SDP,
+          answerSdp: '',
+          guestIce: [],
+          hostIce: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+        FIRESTORE_OP_TIMEOUT_MS,
+        'Quá thời gian khởi tạo kết nối tới phòng.'
+      );
     } catch (err) {
       this.reportGuestFatalFirestoreError(
         err,
@@ -1214,6 +1273,10 @@ export class FirebaseRtcSession {
     }
 
     this.guestRelayActive = true;
+    this.guestRelayLastInboundAt = Date.now();
+    this.guestRelayLastOutboundAt = Date.now();
+    this.registerUnloadCleanup();
+    this.startGuestLivenessMonitor();
 
     const toGuestPath = `rooms/${roomCode}/peers/${peerId}/channels/toGuest`;
     const toGuestRef = doc(
@@ -1231,8 +1294,9 @@ export class FirebaseRtcSession {
       if (!this.closed && this.guestRelayLastHostEid === 0) {
         this.callbacks.onMessage({
           type: 'room:error',
-          message:
-            'Chủ phòng không phản hồi. Vui lòng kiểm tra lại mã phòng hoặc nhờ chủ phòng tạo phòng mới.',
+          message: formatWebViewHint(
+            'Chủ phòng không phản hồi. Vui lòng kiểm tra lại mã phòng hoặc nhờ chủ phòng tạo phòng mới.'
+          ),
         });
         this.close(true);
       }
@@ -1287,6 +1351,7 @@ export class FirebaseRtcSession {
             continue;
           }
           this.guestRelayLastHostEid = decoded.eid;
+          this.guestRelayLastInboundAt = Date.now();
           if (this.guestRelayJoinTimer !== null) {
             window.clearTimeout(this.guestRelayJoinTimer);
             this.guestRelayJoinTimer = null;
@@ -1330,6 +1395,7 @@ export class FirebaseRtcSession {
     if (this.closed || !this.guestRelayActive) return;
 
     if (msg.type === 'player:sync') {
+      this.guestLastSyncMsg = msg;
       const sig = computePlayerSyncSignature(msg);
       if (sig === this.guestRelayLastFlushedSyncSig) {
         return;
@@ -1458,6 +1524,7 @@ export class FirebaseRtcSession {
           });
           this.guestRelaySeq = nextSeq;
         }
+        this.guestRelayLastOutboundAt = Date.now();
       }
     } catch (err) {
       if (!this.closed) {
@@ -1546,12 +1613,97 @@ export class FirebaseRtcSession {
     }
   }
 
+  private registerUnloadCleanup(): void {
+    if (this.unloadCleanupHandler || typeof window === 'undefined') return;
+    const handler = () => {
+      this.close(true);
+    };
+    this.unloadCleanupHandler = handler;
+    window.addEventListener('pagehide', handler);
+    window.addEventListener('beforeunload', handler);
+  }
+
+  private startHostLivenessMonitor(): void {
+    if (this.livenessTimerId !== null) {
+      window.clearInterval(this.livenessTimerId);
+    }
+    this.livenessTimerId = window.setInterval(() => {
+      if (this.closed || this.role !== 'host') return;
+      const now = Date.now();
+      for (const peer of Array.from(this.hostRelayPeers.values())) {
+        if (peer.closed) continue;
+        if (now - peer.lastInboundAt >= PEER_OFFLINE_TIMEOUT_MS) {
+          this.cleanupHostRelayPeer(peer.peerId);
+          void updateDoc(
+            doc(db, 'rooms', peer.roomCode, 'peers', peer.peerId),
+            {
+              status: 'closed',
+              updatedAt: serverTimestamp(),
+            }
+          ).catch(() => {
+            // Ignore cleanup errors
+          });
+          continue;
+        }
+        if (
+          now - peer.lastOutboundAt >= HEARTBEAT_INTERVAL_MS &&
+          !peer.flushing &&
+          peer.pendingSnapshot !== null
+        ) {
+          peer.dirtySnapshot = true;
+          void this.flushHostRelayPeer(peer);
+        }
+      }
+    }, LIVENESS_CHECK_INTERVAL_MS);
+  }
+
+  private startGuestLivenessMonitor(): void {
+    if (this.livenessTimerId !== null) {
+      window.clearInterval(this.livenessTimerId);
+    }
+    this.livenessTimerId = window.setInterval(() => {
+      if (this.closed || this.role !== 'guest' || !this.guestRelayActive) {
+        return;
+      }
+      const now = Date.now();
+      if (
+        this.guestRelayLastHostEid > 0 &&
+        now - this.guestRelayLastInboundAt >= PEER_OFFLINE_TIMEOUT_MS
+      ) {
+        this.close(false);
+        this.callbacks.onClose();
+        return;
+      }
+      if (
+        now - this.guestRelayLastOutboundAt >= HEARTBEAT_INTERVAL_MS &&
+        !this.guestRelayFlushing &&
+        this.guestLastSyncMsg
+      ) {
+        this.guestRelayPendingSync = this.guestLastSyncMsg;
+        this.guestRelayDirtySync = true;
+        void this.flushGuestRelay();
+      }
+    }, LIVENESS_CHECK_INTERVAL_MS);
+  }
+
   close(manual: boolean): void {
     if (this.closed) return;
     this.closed = true;
     this.guestPendingQueue.length = 0;
     this.guestRelayRecentEvents.length = 0;
     this.guestRelayPendingSync = null;
+    this.guestLastSyncMsg = null;
+
+    if (this.unloadCleanupHandler && typeof window !== 'undefined') {
+      window.removeEventListener('pagehide', this.unloadCleanupHandler);
+      window.removeEventListener('beforeunload', this.unloadCleanupHandler);
+      this.unloadCleanupHandler = null;
+    }
+
+    if (this.livenessTimerId !== null) {
+      window.clearInterval(this.livenessTimerId);
+      this.livenessTimerId = null;
+    }
 
     if (this.guestRelayJoinTimer !== null) {
       window.clearTimeout(this.guestRelayJoinTimer);

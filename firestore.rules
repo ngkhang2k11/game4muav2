@@ -28,7 +28,7 @@ service cloud.firestore {
     }
 
     function isValidWorldId(worldId) {
-      return worldId is string && worldId in ['spring', 'summer', 'autumn', 'winter'];
+      return worldId is string && worldId in ['spring', 'summer', 'autumn', 'winter', 'quest'];
     }
 
     function isValidIceList(listVal) {

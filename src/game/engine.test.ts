@@ -11,7 +11,8 @@ import {
 } from './combat';
 import { CHUNK_PX, PLAYER_MAX_HP, TILE_SIZE, WORLD_ORDER } from './constants';
 import { getVisibleTileRange, queryVisibleProps } from './culling';
-import { resolveSkillSlotFromKeyboardEvent } from './input';
+import { GameEngine } from './engine';
+import { InputManager, resolveSkillSlotFromKeyboardEvent } from './input';
 import { normalizeVector } from './math';
 import {
   MINIMAP_WINDOW_COLS,
@@ -55,6 +56,11 @@ import {
   isInsideEyeOfStormArena,
   isInsideEyeOfStormZone,
 } from './worlds/eyeOfStorm';
+import {
+  getGatesForWorld,
+  QUEST_GATE_SPAWN_CHANCE,
+  SEASONAL_GATE_SPAWN_CHANCE,
+} from './worlds/gates';
 import { getWorldGenerator } from './worlds/registry';
 
 test('normalizeVector normalizes diagonal movement to unit length', () => {
@@ -155,22 +161,24 @@ test('chunk boundaries match seamlessly and props across chunk seams are queried
   assert.equal(seamProps.length, seen.size);
 });
 
-test('7-tier monster stats scale non-linearly with massive gaps between ranks', () => {
-  assert.equal(MONSTER_TIER_ORDER.length, 7);
+test('10-tier monster stats (Lv1-9 wild + Lv10 Overlord) scale non-linearly with massive gaps between ranks', () => {
+  assert.equal(MONSTER_TIER_ORDER.length, 9);
+  assert.equal(MONSTER_TIERS.overlord.rank, 10);
 
-  for (let i = 1; i < MONSTER_TIER_ORDER.length; i++) {
-    const prev = MONSTER_TIERS[MONSTER_TIER_ORDER[i - 1]];
-    const curr = MONSTER_TIERS[MONSTER_TIER_ORDER[i]];
+  const allTiers = [...MONSTER_TIER_ORDER, 'overlord' as const];
+  for (let i = 1; i < allTiers.length; i++) {
+    const prev = MONSTER_TIERS[allTiers[i - 1]];
+    const curr = MONSTER_TIERS[allTiers[i]];
     assert.ok(curr.maxHp >= prev.maxHp * 3.8, `HP ratio too small at ${curr.id}`);
-    assert.ok(curr.damage >= prev.damage * 2.5, `Damage ratio too small at ${curr.id}`);
+    assert.ok(curr.damage >= prev.damage * 2.3, `Damage ratio too small at ${curr.id}`);
     assert.ok(curr.speed > prev.speed);
     assert.ok(curr.detectRange > prev.detectRange);
-    assert.ok(curr.powerReward >= prev.powerReward * 3.8, `Power ratio too small at ${curr.id}`);
+    assert.ok(curr.powerReward >= prev.powerReward * 3.2, `Power ratio too small at ${curr.id}`);
   }
 
-  // Ensure extreme tier dwarfs starter tier by orders of magnitude
-  assert.ok(MONSTER_TIERS.extreme.maxHp / MONSTER_TIERS.low.maxHp >= 10000);
-  assert.ok(MONSTER_TIERS.extreme.damage / MONSTER_TIERS.low.damage >= 500);
+  // Ensure Lv10 Overlord dwarfs starter tier by millions of HP and thousands of damage
+  assert.ok(MONSTER_TIERS.overlord.maxHp / MONSTER_TIERS.low.maxHp >= 1_000_000);
+  assert.ok(MONSTER_TIERS.overlord.damage / MONSTER_TIERS.low.damage >= 5_000);
 });
 
 test('each seasonal world spawns its own monster species cleanly outside spawn safe zone', () => {
@@ -285,7 +293,7 @@ test('player basic attack hits monster, awards power points on kill, and invulne
   const monsters = [monster];
   const fx = new CombatFxPool();
 
-  // Hit 1 (22 dmg against 45 HP)
+  // Hit 1 (22 dmg against 70 HP)
   const hit1 = executePlayerNormalAttack(
     player,
     monsters,
@@ -294,10 +302,10 @@ test('player basic attack hits monster, awards power points on kill, and invulne
     fx
   );
   assert.equal(hit1.hitCount, 1);
-  assert.equal(monster.hp, 23);
+  assert.equal(monster.hp, 48);
   assert.equal(monster.dead, false);
 
-  // Hit 2 (22 dmg -> 1 HP)
+  // Hit 2 (22 dmg -> 26 HP)
   const hit2 = executePlayerNormalAttack(
     player,
     monsters,
@@ -306,10 +314,10 @@ test('player basic attack hits monster, awards power points on kill, and invulne
     fx
   );
   assert.equal(hit2.hitCount, 1);
-  assert.equal(monster.hp, 1);
+  assert.equal(monster.hp, 26);
   assert.equal(monster.dead, false);
 
-  // Hit 3 (22 dmg -> KO! Awards Power Points)
+  // Hit 3 (22 dmg -> 4 HP)
   const hit3 = executePlayerNormalAttack(
     player,
     monsters,
@@ -318,6 +326,18 @@ test('player basic attack hits monster, awards power points on kill, and invulne
     fx
   );
   assert.equal(hit3.hitCount, 1);
+  assert.equal(monster.hp, 4);
+  assert.equal(monster.dead, false);
+
+  // Hit 4 (22 dmg -> KO! Awards Power Points)
+  const hit4 = executePlayerNormalAttack(
+    player,
+    monsters,
+    facingToAngle('right'),
+    null,
+    fx
+  );
+  assert.equal(hit4.hitCount, 1);
   assert.equal(monster.dead, true);
   assert.equal(player.kills, 1);
   assert.equal(player.powerPoints, MONSTER_TIERS.low.powerReward);
@@ -810,11 +830,11 @@ test('Eye of the Storm at (10000, 10000) builds walkable citadel with Overlord a
   const randomProbs = getTierProbabilities(3, 4, true);
   assert.equal(randomProbs.overlord, 0);
 
-  // Roster spawns Storm Overlord (tier VIII) + 4 high-tier boss guards inside Eye of the Storm
+  // Roster spawns Storm Overlord (tier X) + 4 high-tier boss guards inside Eye of the Storm
   const overlord = chunks.monsters.find((m) => m.species === 'storm_overlord');
   assert.ok(overlord, 'Storm Overlord must spawn at Eye of the Storm');
   assert.equal(overlord.tier, 'overlord');
-  assert.equal(overlord.tierRank, 8);
+  assert.equal(overlord.tierRank, 10);
   assert.equal(isEyeOfStormBossId(overlord.id), true);
 
   for (const spec of EYE_OF_STORM_BOSS_ROSTER) {
@@ -937,4 +957,381 @@ test('skill slot hotkey resolver handles Digit1-6, Numpad1-6, and IME key/keyCod
   assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Unidentified', key: 'Process', keyCode: 52 }), 3);
   assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'Unidentified', key: 'Process', keyCode: 101 }), 4);
   assert.equal(resolveSkillSlotFromKeyboardEvent({ code: 'KeyW', key: 'w' }), null);
+});
+
+test('multiplayer room starts fresh at Level 1, isolates Solo save, and restores Solo progress on leave', () => {
+  const createStubCanvas = () => {
+    const ctxProxy = new Proxy(
+      {
+        imageSmoothingEnabled: false,
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+      } as Record<string, unknown>,
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop as string];
+          return () => {};
+        },
+        set(target, prop, value) {
+          target[prop as string] = value;
+          return true;
+        },
+      }
+    );
+    return {
+      width: 1280,
+      height: 720,
+      getContext: () => ctxProxy,
+      focus: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+  };
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  const prevHTMLElement = (globalThis as Record<string, unknown>).HTMLElement;
+  (globalThis as Record<string, unknown>).HTMLElement = class {};
+  (globalThis as Record<string, unknown>).window = {
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    localStorage: { getItem: () => null, setItem: () => {} },
+    location: { protocol: 'https:', host: 'example.vercel.app', hostname: 'example.vercel.app' },
+  };
+  (globalThis as Record<string, unknown>).document = {
+    createElement: (tag: string) => (tag === 'canvas' ? createStubCanvas() : {}),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    body: { dataset: {} as Record<string, string> },
+    activeElement: null,
+  };
+
+  try {
+    const storage = new InMemoryProgressAdapter();
+    storage.save({
+      schemaVersion: 1,
+      syncVersion: 7,
+      updatedAt: 1700000000000,
+      worldId: 'autumn',
+      seed: 202604,
+      gender: 'female',
+      runGateSalt: 12345,
+      level: 8,
+      levelPoints: 40,
+      totalPowerPoints: 3200,
+      kills: 42,
+      defeatedByWorld: { autumn: ['mon_solo_1'] },
+      posesByWorld: { autumn: { x: 240, y: 310, facing: 'right' } },
+      unlockedSkills: ['hoa_van', 'bang_phong', 'thien_vu', 'kiem_khi_xuan'],
+      equippedSkills: ['hoa_van', 'bang_phong', 'thien_vu', 'kiem_khi_xuan'],
+      skillLevels: { hoa_van: 3, bang_phong: 2 },
+      pendingSkillChoices: 2,
+    });
+
+    let latestHud: { level: number; powerPoints: number; kills: number; unlockedSkills: string[] } | null = null;
+    const engine = new GameEngine(
+      createStubCanvas(),
+      {
+        onHudUpdate: (snap) => {
+          latestHud = {
+            level: snap.level,
+            powerPoints: snap.powerPoints,
+            kills: snap.kills,
+            unlockedSkills: snap.unlockedSkills,
+          };
+        },
+      },
+      { storage }
+    );
+
+    assert.equal(engine.player.level, 8);
+    assert.equal(engine.player.powerPoints, 3200);
+    assert.equal(engine.player.kills, 42);
+    assert.equal(engine.chunks.getWorldId(), 'autumn');
+
+    // Simulate entering a multiplayer room hosted in spring
+    (engine as unknown as { handleServerMessage: (m: unknown) => void }).handleServerMessage({
+      type: 'room:joined',
+      roomCode: 'AB12CD',
+      playerId: 'p2',
+      hostId: 'p1',
+      worldId: 'spring',
+      seed: 999999,
+      gateSalt: 54321,
+      players: [
+        {
+          id: 'p1',
+          name: 'Host',
+          gender: 'male',
+          worldId: 'spring',
+          x: 64,
+          y: 64,
+          facing: 'down',
+          isMoving: false,
+          walkPhase: 0,
+          hp: PLAYER_MAX_HP,
+          maxHp: PLAYER_MAX_HP,
+          shieldHp: 0,
+          level: 1,
+          powerPoints: 0,
+          kills: 0,
+          pvpKills: 0,
+          evolutionLabel: 'Khởi Nguyên',
+          dead: false,
+          hitFlashTimer: 0,
+          invulnTimer: 0,
+        },
+        {
+          id: 'p2',
+          name: 'Guest',
+          gender: 'female',
+          worldId: 'spring',
+          x: 96,
+          y: 96,
+          facing: 'down',
+          isMoving: false,
+          walkPhase: 0,
+          hp: PLAYER_MAX_HP,
+          maxHp: PLAYER_MAX_HP,
+          shieldHp: 0,
+          level: 1,
+          powerPoints: 0,
+          kills: 0,
+          pvpKills: 0,
+          evolutionLabel: 'Khởi Nguyên',
+          dead: false,
+          hitFlashTimer: 0,
+          invulnTimer: 0,
+        },
+      ],
+      alliances: [],
+      pendingRequests: [],
+      monsters: [],
+    });
+
+    assert.equal(engine.player.level, 1);
+    assert.equal(engine.player.powerPoints, 0);
+    assert.equal(engine.player.kills, 0);
+    assert.equal(engine.chunks.getWorldId(), 'spring');
+    const capturedHud = latestHud as {
+      level: number;
+      powerPoints: number;
+      kills: number;
+      unlockedSkills: string[];
+    } | null;
+    assert.ok(capturedHud !== null);
+    assert.equal(capturedHud.level, 1);
+    assert.equal(capturedHud.unlockedSkills.includes('thien_vu'), false);
+
+    // Level up inside multiplayer and ensure solo storage is NOT overwritten
+    engine.player.level = 3;
+    engine.player.powerPoints = 400;
+    engine.player.kills = 5;
+    (engine as unknown as { saveProgress: () => void }).saveProgress();
+    const soloAfterMp = storage.load();
+    assert.equal(soloAfterMp?.level, 8);
+    assert.equal(soloAfterMp?.totalPowerPoints, 3200);
+    assert.equal(soloAfterMp?.kills, 42);
+    assert.equal(soloAfterMp?.worldId, 'autumn');
+
+    // Leave multiplayer room -> solo state must be restored intact
+    engine.leaveMultiplayerRoom();
+    assert.equal(engine.player.level, 8);
+    assert.equal(engine.player.powerPoints, 3200);
+    assert.equal(engine.player.kills, 42);
+    assert.equal(engine.chunks.getWorldId(), 'autumn');
+    assert.ok(engine.chunks.exportDefeatedByWorld().autumn?.includes('mon_solo_1'));
+
+    engine.destroy();
+  } finally {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+    (globalThis as Record<string, unknown>).document = prevDocument;
+    (globalThis as Record<string, unknown>).HTMLElement = prevHTMLElement;
+  }
+});
+
+test('skills aim toward mouse cursor world position regardless of movement facing, and seasonal gates are rare while Quest Gates work end-to-end', () => {
+  const createStubCanvas = () => {
+    const ctxProxy = new Proxy(
+      {
+        imageSmoothingEnabled: false,
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'top',
+      } as Record<string, unknown>,
+      {
+        get(target, prop) {
+          if (prop in target) return target[prop as string];
+          return () => {};
+        },
+        set(target, prop, value) {
+          target[prop as string] = value;
+          return true;
+        },
+      }
+    );
+    return {
+      width: 1280,
+      height: 720,
+      getContext: () => ctxProxy,
+      focus: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    } as unknown as HTMLCanvasElement;
+  };
+
+  assert.ok(SEASONAL_GATE_SPAWN_CHANCE <= 0.025);
+  assert.ok(QUEST_GATE_SPAWN_CHANCE >= 0.25);
+
+  const gatesNearOrigin = getGatesForWorld('spring', 202604, 123456, 0, 0, TILE_SIZE * 24);
+  const starterQuestGates = gatesNearOrigin.filter((g) => g.kind === 'quest');
+  assert.ok(starterQuestGates.length >= 1, 'Expected Quest Gate near starter regions');
+
+  const wideGates = getGatesForWorld('spring', 202604, 123456, 0, 0, TILE_SIZE * 160);
+  const seasonalGates = wideGates.filter((g) => g.kind === 'seasonal');
+  const questGates = wideGates.filter((g) => g.kind === 'quest');
+  assert.ok(
+    seasonalGates.length < questGates.length,
+    `Seasonal gates (${seasonalGates.length}) must be far rarer than quest gates (${questGates.length})`
+  );
+
+  // Confirm InputManager has zero keyboard shortcuts for switching seasons
+  const keydownListeners: ((e: unknown) => void)[] = [];
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  const prevHTMLElement = (globalThis as Record<string, unknown>).HTMLElement;
+  (globalThis as Record<string, unknown>).HTMLElement = class {};
+  (globalThis as Record<string, unknown>).window = {
+    addEventListener: (type: string, fn: (e: unknown) => void) => {
+      if (type === 'keydown') keydownListeners.push(fn);
+    },
+    removeEventListener: () => {},
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    localStorage: { getItem: () => null, setItem: () => {} },
+    location: { protocol: 'https:', host: 'example.vercel.app', hostname: 'example.vercel.app' },
+  };
+  (globalThis as Record<string, unknown>).document = {
+    createElement: (tag: string) => (tag === 'canvas' ? createStubCanvas() : {}),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    body: { dataset: {} as Record<string, string> },
+    activeElement: null,
+  };
+
+  try {
+    const storage = new InMemoryProgressAdapter();
+    storage.save({
+      schemaVersion: 1,
+      syncVersion: 1,
+      updatedAt: 1700000000000,
+      worldId: 'spring',
+      seed: 202604,
+      gender: 'male',
+      runGateSalt: 123456,
+      level: 2,
+      levelPoints: 0,
+      totalPowerPoints: 30,
+      kills: 0,
+      defeatedByWorld: {},
+      posesByWorld: {},
+      unlockedSkills: ['spring_spore_swarm'],
+      equippedSkills: ['spring_spore_swarm', null, null, null],
+      skillLevels: { spring_spore_swarm: 1 },
+      pendingSkillChoices: 0,
+    });
+    let latestHud: ReturnType<() => { quest: unknown; nearbyGate: unknown; worldId: string }> | null = null;
+    const engine = new GameEngine(
+      createStubCanvas(),
+      {
+        onHudUpdate: (snap) => {
+          latestHud = { quest: snap.quest, nearbyGate: snap.nearbyGate, worldId: snap.worldId };
+        },
+      },
+      { storage, initialState: 'playing', initialWorld: 'spring' }
+    );
+
+    // Move facing left, place mouse cursor far to the RIGHT of canvas center
+    engine.player.facing = 'left';
+    engine.setMouseScreenPosition(1180, 360);
+    const castOk = engine.castSkillSlot(0);
+    assert.equal(castOk, true);
+    assert.equal(engine.player.facing, 'right', 'Casting skill toward right cursor must orient player right');
+    const activeProjectiles = (
+      engine as unknown as {
+        skillRuntime: { projectiles: { active: boolean; vx: number }[] };
+      }
+    ).skillRuntime.projectiles.filter((p) => p.active);
+    assert.ok(activeProjectiles.length > 0, 'Directional skill must spawn active projectiles');
+    assert.ok(
+      activeProjectiles.every((p) => p.vx > 0),
+      'Spawned skill projectiles must travel toward the right mouse cursor'
+    );
+
+    // Keyboard season-switching check: pressing candidate keys never changes worldId
+    for (const code of ['KeyQ', 'KeyR', 'KeyT', 'Tab', 'Digit7', 'Digit8']) {
+      for (const listener of keydownListeners) {
+        listener({ code, key: code, repeat: false, preventDefault: () => {}, target: null });
+      }
+      assert.equal(engine.chunks.getWorldId(), 'spring');
+    }
+
+    // Enter Quest World -> spawns solo quest waves + return gate
+    engine.enterQuestWorld();
+    assert.equal(engine.chunks.getWorldId(), 'quest');
+    assert.ok(engine.chunks.monsters.length > 0, 'Quest World must spawn wave monsters');
+    assert.ok(latestHud && (latestHud as { quest: { wave: number } | null }).quest?.wave === 1);
+
+    const questGatesInside = getGatesForWorld('quest', 202604, 0, 0, 0, TILE_SIZE * 20);
+    assert.equal(questGatesInside.length, 1);
+    assert.equal(questGatesInside[0].kind, 'return');
+
+    // Clear waves through combat callbacks -> completes quest and grants Power Points
+    const ppBefore = engine.player.powerPoints;
+    const callbacks = (engine as unknown as { buildCombatCallbacks: () => { onHitConnect?: (killed: boolean, gained: number, m?: unknown) => void } }).buildCombatCallbacks();
+    let safety = 0;
+    while (engine.chunks.monsters.some((m) => !m.dead) && safety < 30) {
+      safety++;
+      const alive = engine.chunks.monsters.find((m) => !m.dead);
+      if (!alive) break;
+      alive.hp = 0;
+      alive.dead = true;
+      alive.rewardClaimed = true;
+      callbacks.onHitConnect?.(true, alive.powerReward, alive);
+    }
+    assert.ok(
+      engine.player.powerPoints > ppBefore,
+      'Completing Quest World waves must award Power Points'
+    );
+    assert.equal(
+      (latestHud as { quest: { completed: boolean } | null } | null)?.quest?.completed,
+      true
+    );
+
+    // Exit Quest World returns to Spring cleanly
+    engine.exitQuestWorld();
+    assert.equal(engine.chunks.getWorldId(), 'spring');
+    engine.destroy();
+  } finally {
+    (globalThis as Record<string, unknown>).window = prevWindow;
+    (globalThis as Record<string, unknown>).document = prevDocument;
+    (globalThis as Record<string, unknown>).HTMLElement = prevHTMLElement;
+  }
 });

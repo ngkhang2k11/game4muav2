@@ -310,3 +310,127 @@ test('two players can fight the same monster simultaneously and share kill rewar
     'Contributor 2 must receive Power Points'
   );
 });
+
+test('two teammates enter Quest World together, clear quest waves, and both receive shared completion rewards', () => {
+  const manager = new MultiplayerRoomManager();
+  const p1Ws = new MockSocket();
+  const p2Ws = new MockSocket();
+
+  manager.registerConnection(asWs(p1Ws));
+  manager.registerConnection(asWs(p2Ws));
+
+  manager.handleMessage(
+    asWs(p1Ws),
+    JSON.stringify({
+      type: 'room:create',
+      playerName: 'Đội Trưởng',
+      gender: 'male',
+      worldId: 'spring',
+    })
+  );
+  const p1Joined = p1Ws.popAll().find((m) => m.type === 'room:joined');
+  assert.ok(p1Joined && p1Joined.type === 'room:joined');
+
+  manager.handleMessage(
+    asWs(p2Ws),
+    JSON.stringify({
+      type: 'room:join',
+      roomCode: p1Joined.roomCode,
+      playerName: 'Đồng Đội',
+      gender: 'female',
+    })
+  );
+  const p2Joined = p2Ws.popAll().find((m) => m.type === 'room:joined');
+  assert.ok(p2Joined && p2Joined.type === 'room:joined');
+  p1Ws.popAll();
+
+  // Player 1 enters Quest World via Quest Gate sync
+  manager.handleMessage(
+    asWs(p1Ws),
+    JSON.stringify({
+      type: 'player:sync',
+      worldId: 'quest',
+      x: 16,
+      y: 80,
+      facing: 'down',
+      isMoving: false,
+      walkPhase: 0,
+      gender: 'male',
+      level: 1,
+      maxHp: PLAYER_MAX_HP,
+      shieldHp: 0,
+      powerPoints: 0,
+      kills: 0,
+      evolutionLabel: 'Tân Binh',
+      attackDamage: 100,
+      defensePct: 0,
+    })
+  );
+
+  // Player 2 clicks Join Teammates in Quest
+  manager.handleMessage(
+    asWs(p2Ws),
+    JSON.stringify({
+      type: 'quest:join_teammates',
+    })
+  );
+
+  const p2QuestSnap = p2Ws
+    .popAll()
+    .find((m) => m.type === 'world:snapshot' && m.worldId === 'quest');
+  assert.ok(p2QuestSnap && p2QuestSnap.type === 'world:snapshot');
+  assert.ok(p2QuestSnap.quest && p2QuestSnap.quest.coOpCount === 2);
+  p1Ws.popAll();
+
+  // Teammates defeat all quest monsters across waves
+  let completedReward = 0;
+  let safety = 0;
+  while (completedReward === 0 && safety < 25) {
+    safety++;
+    manager.tick(0.05);
+    const snaps = p1Ws
+      .popAll()
+      .concat(p2Ws.popAll());
+    const completedMsg = snaps.find((m) => m.type === 'quest:completed');
+    if (completedMsg && completedMsg.type === 'quest:completed') {
+      completedReward = completedMsg.rewardPowerPoints;
+      assert.ok((completedMsg.rewardsByPlayer[p1Joined.playerId] ?? 0) > 0);
+      assert.ok((completedMsg.rewardsByPlayer[p2Joined.playerId] ?? 0) > 0);
+      break;
+    }
+
+    const latestSnap = [...snaps]
+      .reverse()
+      .find((m) => m.type === 'world:snapshot' && m.worldId === 'quest');
+    if (!latestSnap || latestSnap.type !== 'world:snapshot') continue;
+
+    const alive = latestSnap.monsters.filter((m) => !m.dead);
+    for (let i = 0; i < alive.length; i++) {
+      const target = alive[i];
+      const hitter = i % 2 === 0 ? p1Ws : p2Ws;
+      manager.handleMessage(
+        asWs(hitter),
+        JSON.stringify({
+          type: 'combat:hit_monster',
+          worldId: 'quest',
+          monsterId: target.id,
+          damage: target.maxHp,
+          pushX: 1,
+          pushY: 0,
+          knockback: 0,
+        })
+      );
+    }
+
+    const afterHits = p1Ws.popAll().concat(p2Ws.popAll());
+    const completedNow = afterHits.find((m) => m.type === 'quest:completed');
+    if (completedNow && completedNow.type === 'quest:completed') {
+      completedReward = completedNow.rewardPowerPoints;
+      assert.ok((completedNow.rewardsByPlayer[p1Joined.playerId] ?? 0) > 0);
+      assert.ok((completedNow.rewardsByPlayer[p2Joined.playerId] ?? 0) > 0);
+      break;
+    }
+  }
+
+  assert.ok(completedReward > 0, 'Co-op quest should complete and reward teammates');
+});

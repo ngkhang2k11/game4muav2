@@ -27,11 +27,13 @@ export const LEVELING_CONFIG: LevelingFormulaConfig = {
 export const TIER_SOFT_CAP_LEVEL: Record<MonsterTierId, number> = {
   low: 2,
   low_mid: 5,
-  mid: 9,
-  mid_high: 15,
-  high: 24,
-  very_high: 36,
-  extreme: 50,
+  mid: 10,
+  mid_high: 16,
+  high: 23,
+  very_high: 31,
+  extreme: 39,
+  mythic: 46,
+  calamity: 50,
   overlord: 99,
 };
 
@@ -111,13 +113,13 @@ export function computeCharacterStatsForLevel(
 
   return {
     level: lv,
-    maxHp: 180 + d * 110 + Math.floor(Math.pow(d, 2.05) * 4.2),
-    attackBonus: d * 6 + Math.floor(Math.pow(d, 1.48) * 2),
+    maxHp: 180 + d * 120 + Math.floor(Math.pow(d, 2.82) * 2.5),
+    attackBonus: d * 8 + Math.floor(Math.pow(d, 2.35) * 2.2),
     moveSpeed: Math.min(220, 152 + d * 2),
     defenseReduction: Math.min(0.5, Number((d * 0.015).toFixed(3))),
     evolutionStage: evo.stage,
     evolutionLabel: evo.label,
-    skillPowerBonus: Number((1 + d * 0.08).toFixed(2)),
+    skillPowerBonus: Number((1 + d * 0.14).toFixed(2)),
     skillSlotCapacity: hasStormAuthority ? 6 : 4,
   };
 }

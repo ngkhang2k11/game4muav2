@@ -1,4 +1,4 @@
-import type { CameraState, SeasonWorldId } from './types';
+import type { CameraState, WorldId } from './types';
 
 interface Particle {
   x: number;
@@ -13,11 +13,12 @@ interface Particle {
 
 const POOL_SIZE = 128;
 
-const WORLD_PARTICLE_COLORS: Record<SeasonWorldId, string[]> = {
+const WORLD_PARTICLE_COLORS: Record<WorldId, string[]> = {
   spring: ['#f9b7d2', '#ffdceb', '#fff3b8'],
   summer: ['#fff099', '#ffe169', '#a6f086'],
   autumn: ['#eb8634', '#e85d3f', '#f7b54a'],
   winter: ['#ffffff', '#dceef7', '#b8e3fa'],
+  quest: ['#42f59e', '#ffe066', '#8de2ff'],
 };
 
 /**
@@ -65,7 +66,7 @@ export class ParticlePool {
     }
   }
 
-  update(dt: number, camera: CameraState, worldId: SeasonWorldId): void {
+  update(dt: number, camera: CameraState, worldId: WorldId): void {
     this.spawnTimer += dt;
     if (this.spawnTimer >= 0.08) {
       this.spawnTimer = 0;
@@ -100,7 +101,7 @@ export class ParticlePool {
     ctx.globalAlpha = 1;
   }
 
-  private spawnInCamera(camera: CameraState, worldId: SeasonWorldId): void {
+  private spawnInCamera(camera: CameraState, worldId: WorldId): void {
     const x = camera.x + Math.random() * camera.viewWidth;
     const y = camera.y + Math.random() * camera.viewHeight;
     const colors = WORLD_PARTICLE_COLORS[worldId];
@@ -112,11 +113,11 @@ export class ParticlePool {
     p.x = x;
     p.y = y;
     p.color = color;
-    p.size = worldId === 'winter' || worldId === 'spring' ? 3 : 2;
+    p.size = worldId === 'winter' || worldId === 'spring' || worldId === 'quest' ? 3 : 2;
     p.maxLife = 2.4 + Math.random() * 1.8;
     p.life = p.maxLife;
 
-    if (worldId === 'summer') {
+    if (worldId === 'summer' || worldId === 'quest') {
       p.vx = (Math.random() - 0.5) * 14;
       p.vy = -8 - Math.random() * 10;
     } else if (worldId === 'winter') {

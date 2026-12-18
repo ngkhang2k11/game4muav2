@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FC } from 'react';
 
+import { isRestrictedInAppWebView } from '../firebase';
 import {
   PLAYER_SPRITE_HEIGHT,
   PLAYER_SPRITE_WIDTH,
@@ -11,11 +12,12 @@ import type {
   MultiplayerHudState,
   PlayerGender,
   SeasonWorldId,
+  WorldId,
 } from '../game/types';
 
 interface TitleScreenProps {
   selectedGender: PlayerGender;
-  selectedWorld: SeasonWorldId;
+  selectedWorld: WorldId;
   multiplayer: MultiplayerHudState;
   onSelectGender: (gender: PlayerGender) => void;
   onSelectWorld: (worldId: SeasonWorldId) => void;
@@ -128,9 +130,72 @@ export const TitleScreen: FC<TitleScreenProps> = ({
     multiplayer.playerName || 'Lãng Khách'
   );
   const [roomCodeInput, setRoomCodeInput] = useState<string>('');
+  const [inAppWebView] = useState(() => isRestrictedInAppWebView());
+  const [copyFeedback, setCopyFeedback] = useState(false);
+  const [iosOpenHint, setIosOpenHint] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const activeCharacter =
     CHARACTER_OPTIONS.find((c) => c.id === selectedGender) ?? CHARACTER_OPTIONS[0];
   const isConnecting = multiplayer.status === 'connecting';
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const copyGameLink = async (): Promise<void> => {
+    if (typeof window === 'undefined') return;
+    const url = window.location.href;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+    if (!copied) {
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = url;
+        textarea.setAttribute('readonly', '');
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(textarea);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      setCopyFeedback(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyFeedback(false);
+        copyTimerRef.current = null;
+      }, 2000);
+    }
+  };
+
+  const openInExternalBrowser = (): void => {
+    if (typeof window === 'undefined') return;
+    const ua = navigator.userAgent || '';
+    if (/Android/i.test(ua)) {
+      const target = `${window.location.host}${window.location.pathname}${window.location.search}${window.location.hash}`;
+      window.location.href = `intent://${target}#Intent;scheme=https;package=com.android.chrome;end`;
+      return;
+    }
+    setIosOpenHint(true);
+    void copyGameLink();
+  };
 
   return (
     <div
@@ -458,6 +523,46 @@ export const TitleScreen: FC<TitleScreenProps> = ({
                 </p>
               )}
 
+              {(inAppWebView || Boolean(multiplayer.error)) && (
+                <div
+                  data-testid="webview-browser-helper"
+                  className="mt-2.5 border border-[#4f5666] bg-[#11151d]/95 p-2.5"
+                >
+                  <p className="text-[11px] leading-snug text-[#d9d0be]">
+                    {inAppWebView
+                      ? 'Trình duyệt trong Zalo/ứng dụng thường chặn kết nối phòng trực tuyến. Nếu bị kẹt, hãy mở bằng Chrome hoặc Safari.'
+                      : 'Nếu mạng ổn định nhưng vẫn khó vào phòng, hãy thử sao chép link và mở lại bằng Chrome/Safari.'}
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      data-testid="copy-room-link-btn"
+                      onClick={() => {
+                        void copyGameLink();
+                      }}
+                      className="pixel-btn min-h-[44px] cursor-pointer whitespace-nowrap border-[#6ef29c]/70 bg-[#1a2923] px-3 py-1.5 text-xs font-bold tracking-wide text-[#b8ffd0] hover:bg-[#243931]"
+                    >
+                      {copyFeedback ? 'Đã chép link!' : 'Sao chép link'}
+                    </button>
+                    {inAppWebView && (
+                      <button
+                        type="button"
+                        data-testid="open-external-browser-btn"
+                        onClick={openInExternalBrowser}
+                        className="pixel-btn min-h-[44px] cursor-pointer whitespace-nowrap border-[#ffd859]/80 bg-[#2a2719] px-3 py-1.5 text-xs font-bold tracking-wide text-[#ffd859] hover:bg-[#3a3521]"
+                      >
+                        Mở bằng Chrome
+                      </button>
+                    )}
+                  </div>
+                  {iosOpenHint && (
+                    <p className="mt-1.5 text-[11px] text-[#ffd859]">
+                      Đã sao chép link. Trên iPhone, hãy bấm dấu ⋯ ở góc trên rồi chọn Mở bằng Safari / Chrome.
+                    </p>
+                  )}
+                </div>
+              )}
+
               <p className="mt-2 text-[11px] text-[#9ea8b8]">
                 Lập liên minh để không gây sát thương cho đồng đội và cùng săn chung quái vật.
               </p>
@@ -467,7 +572,7 @@ export const TitleScreen: FC<TitleScreenProps> = ({
       </main>
 
       <p className="mt-2 text-center text-[11px] tracking-wide text-[#d9d0be] drop-shadow-[0_2px_0_#0b0d11] sm:text-xs">
-        WASD di chuyển · Space / Click đánh · 1–4 kỹ năng · K bộ sưu tập · E qua cửa giao mùa · P tạm dừng
+        WASD di chuyển · Chuột ngắm chiêu &amp; đánh · 1–4 kỹ năng · K bộ sưu tập · E qua cửa · P tạm dừng
       </p>
     </div>
   );

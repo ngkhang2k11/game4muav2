@@ -192,7 +192,7 @@ export function applyDamageToMonster(
     m.slowPct = Math.max(m.slowPct, options.slowPct);
     m.slowTimer = Math.max(m.slowTimer, options.slowDuration);
   }
-  if (options.stunDuration && m.tierRank < 7) {
+  if (options.stunDuration && m.tierRank < 8) {
     const stunScale = m.tierRank >= 5 ? 0.5 : 1;
     m.stunTimer = Math.max(m.stunTimer, options.stunDuration * stunScale);
   }
