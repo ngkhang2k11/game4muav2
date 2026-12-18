@@ -197,6 +197,7 @@ export class GameEngine {
   private mpNotices: InternalNotice[] = [];
   private remotePlayers: RemotePlayerView[] = [];
   private remoteSlashes: RemoteSlashEffect[] = [];
+  private monsterServerTargets = new Map<string, { x: number; y: number }>();
   private mpSyncAccumulator = 0;
 
   constructor(
@@ -333,6 +334,7 @@ export class GameEngine {
           this.mpPendingRequests = [];
           this.remotePlayers = [];
           this.remoteSlashes = [];
+          this.monsterServerTargets.clear();
           this.setGameState('title');
         }
       },
@@ -530,6 +532,7 @@ export class GameEngine {
     this.mpNotices = [];
     this.remotePlayers = [];
     this.remoteSlashes = [];
+    this.monsterServerTargets.clear();
     this.runGateSalt = createRandomGateSalt();
     this.chunks.setGateSalt(this.runGateSalt);
     const saved = this.storage.load();
@@ -665,6 +668,7 @@ export class GameEngine {
   ): void {
     const existing = new Map(this.chunks.monsters.map((m) => [m.id, m]));
     const nextMonsters = [];
+    this.monsterServerTargets.clear();
 
     for (let i = 0; i < synced.length; i++) {
       const sm = synced[i];
@@ -680,15 +684,14 @@ export class GameEngine {
         );
         m.homeX = sm.homeX;
         m.homeY = sm.homeY;
+        this.monsterServerTargets.set(sm.id, { x: sm.x, y: sm.y });
       } else {
         const dist = Math.hypot(sm.x - m.x, sm.y - m.y);
-        if (dist > 96) {
+        if (dist > 110) {
           m.x = sm.x;
           m.y = sm.y;
-        } else {
-          m.x += (sm.x - m.x) * 0.58;
-          m.y += (sm.y - m.y) * 0.58;
         }
+        this.monsterServerTargets.set(sm.id, { x: sm.x, y: sm.y });
       }
       m.facing = sm.facing;
       m.hp = sm.hp;
@@ -1851,7 +1854,7 @@ export class GameEngine {
   private tickMultiplayerVisuals(dt: number): void {
     if (this.mpMode !== 'multiplayer') return;
 
-    const lerpRate = Math.min(1, dt * 15);
+    const lerpRate = Math.min(1, dt * 18);
     for (let i = 0; i < this.remotePlayers.length; i++) {
       const rp = this.remotePlayers[i];
       rp.x += (rp.targetX - rp.x) * lerpRate;
@@ -2108,9 +2111,15 @@ export class GameEngine {
         },
       });
     } else {
-      // Smooth local monster interpolation & KO fade between 20Hz snapshots
+      // Smooth local monster interpolation & KO fade between snapshots
+      const monsterLerp = Math.min(1, dt * 16);
       for (let i = 0; i < this.chunks.monsters.length; i++) {
         const m = this.chunks.monsters[i];
+        const target = this.monsterServerTargets.get(m.id);
+        if (target) {
+          m.x += (target.x - m.x) * monsterLerp;
+          m.y += (target.y - m.y) * monsterLerp;
+        }
         if (m.hitFlashTimer > 0) {
           m.hitFlashTimer = Math.max(0, m.hitFlashTimer - dt);
         }

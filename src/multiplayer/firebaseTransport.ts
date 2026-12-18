@@ -18,6 +18,7 @@ import {
 import {
   db,
   ensureFirebaseSignedIn,
+  formatWebViewHint,
   handleFirestoreError,
   OperationType,
 } from '../firebase';
@@ -38,10 +39,10 @@ const MAX_RELAY_EVENTS_PER_BATCH = 20;
 const MAX_RELAY_CRITICAL_EVENTS = 19;
 const MAX_RELAY_MONSTERS_PER_SNAPSHOT = 65;
 const RELAY_CRITICAL_RETENTION_MS = 6500;
-const HOST_RELAY_SNAPSHOT_INTERVAL_MS = 320;
-const HOST_RELAY_CRITICAL_INTERVAL_MS = 90;
-const GUEST_RELAY_SYNC_INTERVAL_MS = 260;
-const GUEST_RELAY_CRITICAL_INTERVAL_MS = 80;
+const HOST_RELAY_SNAPSHOT_INTERVAL_MS = 100;
+const HOST_RELAY_CRITICAL_INTERVAL_MS = 25;
+const GUEST_RELAY_SYNC_INTERVAL_MS = 100;
+const GUEST_RELAY_CRITICAL_INTERVAL_MS = 25;
 const DIRECT_RELAY_OFFER_SDP = 'relay-direct-v1';
 
 function generateRoomCode(): string {
@@ -301,6 +302,7 @@ interface HostRelayPeerEntry {
   flushTimer: number | null;
   flushing: boolean;
   flushAgain: boolean;
+  lastFlushStartAt: number;
   closed: boolean;
 }
 
@@ -344,6 +346,7 @@ export class FirebaseRtcSession {
   private guestRelayFlushTimer: number | null = null;
   private guestRelayFlushing = false;
   private guestRelayFlushAgain = false;
+  private guestRelayLastFlushStartAt = 0;
 
   constructor(callbacks: FirebaseRtcCallbacks) {
     this.callbacks = callbacks;
@@ -432,7 +435,16 @@ export class FirebaseRtcSession {
         ) {
           continue;
         }
-        handleFirestoreError(err, OperationType.GET, checkPath);
+        try {
+          handleFirestoreError(err, OperationType.GET, checkPath);
+        } catch {
+          // Structured error logged via handleFirestoreError
+        }
+        throw new Error(
+          formatWebViewHint(
+            'Không thể kết nối tới máy chủ phòng trực tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.'
+          )
+        );
       }
     }
 
@@ -452,7 +464,16 @@ export class FirebaseRtcSession {
         updatedAt: serverTimestamp(),
       });
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, roomPath);
+      try {
+        handleFirestoreError(err, OperationType.CREATE, roomPath);
+      } catch {
+        // Structured error logged via handleFirestoreError
+      }
+      throw new Error(
+        formatWebViewHint(
+          'Không thể tạo phòng trực tuyến. Vui lòng kiểm tra kết nối mạng và thử lại.'
+        )
+      );
     }
 
     if (this.closed) {
@@ -745,6 +766,7 @@ export class FirebaseRtcSession {
       flushTimer: null,
       flushing: false,
       flushAgain: false,
+      lastFlushStartAt: 0,
       closed: false,
     };
 
@@ -911,6 +933,7 @@ export class FirebaseRtcSession {
 
     peer.flushing = true;
     peer.flushAgain = false;
+    peer.lastFlushStartAt = Date.now();
 
     let snapWire: RelayWireEvent | null = null;
     let flushedSnapSig: string | null = null;
@@ -1005,12 +1028,12 @@ export class FirebaseRtcSession {
           peer.dirtyCritical ||
           (peer.dirtySnapshot && peer.pendingSnapshot !== null))
       ) {
-        this.scheduleHostRelayFlush(
-          peer,
-          peer.dirtyCritical
-            ? HOST_RELAY_CRITICAL_INTERVAL_MS
-            : HOST_RELAY_SNAPSHOT_INTERVAL_MS
-        );
+        const targetInterval = peer.dirtyCritical
+          ? HOST_RELAY_CRITICAL_INTERVAL_MS
+          : HOST_RELAY_SNAPSHOT_INTERVAL_MS;
+        const elapsed = Date.now() - peer.lastFlushStartAt;
+        const nextDelay = Math.max(15, targetInterval - elapsed);
+        this.scheduleHostRelayFlush(peer, nextDelay);
       }
     }
   }
@@ -1084,7 +1107,7 @@ export class FirebaseRtcSession {
     if (!this.closed) {
       this.callbacks.onMessage({
         type: 'room:error',
-        message: friendlyMessage,
+        message: formatWebViewHint(friendlyMessage),
       });
       this.close(true);
     }
@@ -1326,6 +1349,14 @@ export class FirebaseRtcSession {
       sticky: msg.type === 'room:join',
     });
     this.guestRelayDirtyCritical = true;
+    if (msg.type === 'room:join' || msg.type === 'party:teleport') {
+      if (this.guestRelayFlushTimer !== null) {
+        window.clearTimeout(this.guestRelayFlushTimer);
+        this.guestRelayFlushTimer = null;
+      }
+      void this.flushGuestRelay();
+      return;
+    }
     this.scheduleGuestRelayFlush(GUEST_RELAY_CRITICAL_INTERVAL_MS);
   }
 
@@ -1368,6 +1399,7 @@ export class FirebaseRtcSession {
 
     this.guestRelayFlushing = true;
     this.guestRelayFlushAgain = false;
+    this.guestRelayLastFlushStartAt = Date.now();
 
     let syncWire: RelayWireEvent | null = null;
     let flushedSyncSig: string | null = null;
@@ -1466,11 +1498,12 @@ export class FirebaseRtcSession {
           this.guestRelayDirtyCritical ||
           (this.guestRelayDirtySync && this.guestRelayPendingSync !== null))
       ) {
-        this.scheduleGuestRelayFlush(
-          this.guestRelayDirtyCritical
-            ? GUEST_RELAY_CRITICAL_INTERVAL_MS
-            : GUEST_RELAY_SYNC_INTERVAL_MS
-        );
+        const targetInterval = this.guestRelayDirtyCritical
+          ? GUEST_RELAY_CRITICAL_INTERVAL_MS
+          : GUEST_RELAY_SYNC_INTERVAL_MS;
+        const elapsed = Date.now() - this.guestRelayLastFlushStartAt;
+        const nextDelay = Math.max(15, targetInterval - elapsed);
+        this.scheduleGuestRelayFlush(nextDelay);
       }
     }
   }

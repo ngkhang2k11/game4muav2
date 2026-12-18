@@ -1,3 +1,4 @@
+import { formatWebViewHint } from '../firebase';
 import { FirebaseRtcSession } from './firebaseTransport';
 import type {
   ClientToServerMessage,
@@ -19,6 +20,7 @@ export class MultiplayerClient {
   private pendingQueue: ClientToServerMessage[] = [];
   private manualClose = false;
   private connectPromise: Promise<void> | null = null;
+  private serverHealthAvailable: boolean | null = null;
 
   constructor(handlers: MultiplayerClientHandlers) {
     this.handlers = handlers;
@@ -36,21 +38,29 @@ export class MultiplayerClient {
   }
 
   private async checkServerHealth(): Promise<{ ok: boolean; status?: number }> {
+    if (this.serverHealthAvailable === false) {
+      return { ok: false };
+    }
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 3500);
+    const timer = window.setTimeout(() => controller.abort(), 1500);
     try {
       const res = await fetch('/api/health', {
         method: 'GET',
-        credentials: 'include',
         cache: 'no-store',
         signal: controller.signal,
       });
       if (!res.ok) {
+        this.serverHealthAvailable = false;
         return { ok: false, status: res.status };
       }
       const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-      return { ok: Boolean(data?.ok), status: res.status };
+      const ok = Boolean(data?.ok);
+      if (!ok) {
+        this.serverHealthAvailable = false;
+      }
+      return { ok, status: res.status };
     } catch {
+      this.serverHealthAvailable = false;
       return { ok: false };
     } finally {
       window.clearTimeout(timer);
@@ -196,8 +206,10 @@ export class MultiplayerClient {
       const rawMsg = err instanceof Error ? err.message : '';
       const friendlyMessage =
         rawMsg && !rawMsg.trim().startsWith('{')
-          ? rawMsg
-          : 'Không thể kết nối phòng trực tuyến. Hãy kiểm tra lại mã phòng hoặc thử lại.';
+          ? formatWebViewHint(rawMsg)
+          : formatWebViewHint(
+              'Không thể kết nối phòng trực tuyến. Hãy kiểm tra lại mã phòng hoặc thử lại.'
+            );
       this.handlers.onMessage({
         type: 'room:error',
         message: friendlyMessage,

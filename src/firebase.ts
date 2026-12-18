@@ -1,16 +1,71 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserSessionPersistence,
   getAuth,
+  inMemoryPersistence,
+  initializeAuth,
   onAuthStateChanged,
+  setPersistence,
   signInAnonymously,
+  type Auth,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
+import {
+  doc,
+  getDocFromServer,
+  getFirestore,
+  initializeFirestore,
+  type Firestore,
+} from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
+export function isRestrictedInAppWebView(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Zalo|FBAN|FBAV|FB_IAB|Messenger|Instagram|Line\/|MicroMessenger|BytedanceWebview|TikTok|;\s*wv\)/i.test(
+    ua
+  );
+}
+
+export function formatWebViewHint(message: string): string {
+  if (!isRestrictedInAppWebView()) return message;
+  if (/Zalo|trình duyệt/i.test(message)) return message;
+  return `${message} (Nếu đang mở trong Zalo, hãy bấm dấu ⋯ → Mở bằng trình duyệt Chrome/Safari).`;
+}
+
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
+
+function initDb(): Firestore {
+  try {
+    return initializeFirestore(
+      app,
+      isRestrictedInAppWebView()
+        ? { experimentalForceLongPolling: true }
+        : { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+}
+
+function initAuth(): Auth {
+  try {
+    return initializeAuth(app, {
+      persistence: [
+        browserLocalPersistence,
+        browserSessionPersistence,
+        inMemoryPersistence,
+      ],
+    });
+  } catch {
+    return getAuth(app);
+  }
+}
+
+export const db = initDb();
+export const auth = initAuth();
 
 export enum OperationType {
   CREATE = 'create',
@@ -90,7 +145,7 @@ function waitForInitialAuth(): Promise<User | null> {
         unsub();
         resolve(auth.currentUser);
       }
-    }, 1000);
+    }, 600);
     const unsub = onAuthStateChanged(auth, (user) => {
       if (!done) {
         done = true;
@@ -111,22 +166,36 @@ export async function ensureFirebaseSignedIn(): Promise<User> {
   try {
     const result = await signInAnonymously(auth);
     if (!result.user) {
-      throw new Error('Không thể khởi tạo phiên kết nối phòng.');
+      throw new Error(formatWebViewHint('Không thể khởi tạo phiên kết nối phòng.'));
     }
     return result.user;
-  } catch (err) {
-    const code =
-      typeof err === 'object' && err !== null && 'code' in err
-        ? String((err as { code?: unknown }).code)
+  } catch (firstErr) {
+    const firstCode =
+      typeof firstErr === 'object' && firstErr !== null && 'code' in firstErr
+        ? String((firstErr as { code?: unknown }).code)
         : '';
     if (
-      code === 'auth/operation-not-allowed' ||
-      code === 'auth/admin-restricted-operation'
+      firstCode === 'auth/operation-not-allowed' ||
+      firstCode === 'auth/admin-restricted-operation'
     ) {
       throw new Error(
         'Chưa bật đăng nhập ẩn danh (Anonymous) trong Firebase Console. Hãy bật Anonymous tại Authentication → Sign-in method rồi thử lại.'
       );
     }
-    throw new Error('Không thể khởi tạo phiên kết nối phòng trực tuyến.');
+
+    // Retry once using pure in-memory persistence when WebView blocks localStorage/cookies
+    try {
+      await setPersistence(auth, inMemoryPersistence);
+      const retryResult = await signInAnonymously(auth);
+      if (retryResult.user) {
+        return retryResult.user;
+      }
+    } catch {
+      // Fall through to formatted error below
+    }
+
+    throw new Error(
+      formatWebViewHint('Không thể khởi tạo phiên kết nối phòng trực tuyến.')
+    );
   }
 }
