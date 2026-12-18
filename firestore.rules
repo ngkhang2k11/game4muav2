@@ -205,7 +205,7 @@ service cloud.firestore {
           && isValidPeer(incoming())
           && incoming().roomCode == roomId
           && incoming().guestUid == request.auth.uid
-          && incoming().status == 'offering'
+          && incoming().status in ['offering', 'relay']
           && incoming().answerSdp == ''
           && incoming().hostIce.size() == 0
           && incoming().createdAt == request.time
@@ -264,7 +264,11 @@ service cloud.firestore {
             && isValidRoomCode(roomId)
             && isValidId(peerId)
             && channelId in ['toHost', 'toGuest']
-            && (existing().hostUid == request.auth.uid || existing().guestUid == request.auth.uid);
+            && exists(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId))
+            && (
+              get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.hostUid == request.auth.uid
+              || get(/databases/$(database)/documents/rooms/$(roomId)/peers/$(peerId)).data.guestUid == request.auth.uid
+            );
 
           allow list: if false;
 

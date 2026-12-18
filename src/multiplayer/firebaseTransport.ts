@@ -33,7 +33,6 @@ const RTC_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 const MAX_ICE_CANDIDATES = 24;
-const P2P_HANDSHAKE_TIMEOUT_MS = 4500;
 const RELAY_JOIN_TIMEOUT_MS = 12_000;
 const MAX_RELAY_EVENTS_PER_BATCH = 20;
 const MAX_RELAY_CRITICAL_EVENTS = 19;
@@ -43,7 +42,7 @@ const HOST_RELAY_SNAPSHOT_INTERVAL_MS = 320;
 const HOST_RELAY_CRITICAL_INTERVAL_MS = 90;
 const GUEST_RELAY_SYNC_INTERVAL_MS = 260;
 const GUEST_RELAY_CRITICAL_INTERVAL_MS = 80;
-const FALLBACK_OFFER_SDP = 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n';
+const DIRECT_RELAY_OFFER_SDP = 'relay-direct-v1';
 
 function generateRoomCode(): string {
   let code = '';
@@ -320,18 +319,14 @@ export class FirebaseRtcSession {
   private readonly hostRelayPeers = new Map<string, HostRelayPeerEntry>();
 
   // Guest state
-  private guestPc: RTCPeerConnection | null = null;
-  private guestChannel: RTCDataChannel | null = null;
   private guestPeerUnsub: Unsubscribe | null = null;
   private guestPeerId: string | null = null;
   private guestHostUid: string | null = null;
   private guestUid: string | null = null;
   private guestPendingQueue: ClientToServerMessage[] = [];
-  private guestHandshakeTimer: number | null = null;
 
-  // Guest Firestore relay fallback state
+  // Guest Firestore relay state
   private guestRelayActive = false;
-  private guestRelaySwitching = false;
   private guestToGuestUnsub: Unsubscribe | null = null;
   private guestRelayJoinTimer: number | null = null;
   private guestRelayLastHostEid = 0;
@@ -354,16 +349,17 @@ export class FirebaseRtcSession {
     this.callbacks = callbacks;
   }
 
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   isOpen(): boolean {
     if (this.closed) return false;
     if (this.role === 'host') {
       return this.roomManager !== null && this.hostLoopSocket !== null;
     }
     if (this.role === 'guest') {
-      return (
-        this.guestRelayActive ||
-        (this.guestChannel !== null && this.guestChannel.readyState === 'open')
-      );
+      return this.guestRelayActive;
     }
     return false;
   }
@@ -400,11 +396,7 @@ export class FirebaseRtcSession {
         this.enqueueGuestRelayMessage(msg);
         return;
       }
-      if (this.guestChannel && this.guestChannel.readyState === 'open') {
-        this.guestChannel.send(JSON.stringify(msg));
-      } else {
-        this.guestPendingQueue.push(msg);
-      }
+      this.guestPendingQueue.push(msg);
     }
   }
 
@@ -810,7 +802,12 @@ export class FirebaseRtcSession {
       },
       (error) => {
         if (!this.closed && !relayPeer.closed) {
-          handleFirestoreError(error, OperationType.GET, toHostPath);
+          try {
+            handleFirestoreError(error, OperationType.GET, toHostPath);
+          } catch {
+            // Structured error already logged via handleFirestoreError
+          }
+          this.cleanupHostRelayPeer(peerId);
         }
       }
     );
@@ -875,6 +872,14 @@ export class FirebaseRtcSession {
       sticky: msg.type === 'room:joined',
     });
     peer.dirtyCritical = true;
+    if (msg.type === 'room:joined' || msg.type === 'room:error') {
+      if (peer.flushTimer !== null) {
+        window.clearTimeout(peer.flushTimer);
+        peer.flushTimer = null;
+      }
+      void this.flushHostRelayPeer(peer);
+      return;
+    }
     this.scheduleHostRelayFlush(peer, HOST_RELAY_CRITICAL_INTERVAL_MS);
   }
 
@@ -980,11 +985,16 @@ export class FirebaseRtcSession {
         } catch {
           // Fall through to structured error handler
         }
-        handleFirestoreError(
-          err,
-          peer.channelCreated ? OperationType.UPDATE : OperationType.CREATE,
-          toGuestPath
-        );
+        try {
+          handleFirestoreError(
+            err,
+            peer.channelCreated ? OperationType.UPDATE : OperationType.CREATE,
+            toGuestPath
+          );
+        } catch {
+          // Structured error already logged via handleFirestoreError
+        }
+        this.cleanupHostRelayPeer(peer.peerId);
       }
     } finally {
       peer.flushing = false;
@@ -1049,10 +1059,34 @@ export class FirebaseRtcSession {
     const entry = this.hostPeers.get(peerId);
     if (!entry) return;
     this.hostPeers.delete(peerId);
+    if (this.roomManager && entry.socket) {
+      this.roomManager.handleDisconnect(entry.socket);
+      entry.socket = null;
+    }
     try {
       entry.pc.close();
     } catch {
       // Ignore close errors
+    }
+  }
+
+  private reportGuestFatalFirestoreError(
+    err: unknown,
+    op: OperationType,
+    path: string,
+    friendlyMessage: string
+  ): void {
+    try {
+      handleFirestoreError(err, op, path);
+    } catch {
+      // Structured FirestoreErrorInfo already logged via handleFirestoreError
+    }
+    if (!this.closed) {
+      this.callbacks.onMessage({
+        type: 'room:error',
+        message: friendlyMessage,
+      });
+      this.close(true);
     }
   }
 
@@ -1084,8 +1118,16 @@ export class FirebaseRtcSession {
       }
       roomData = snap.data();
     } catch (err) {
-      handleFirestoreError(err, OperationType.GET, roomPath);
+      this.reportGuestFatalFirestoreError(
+        err,
+        OperationType.GET,
+        roomPath,
+        'Không thể kiểm tra phòng trực tuyến. Vui lòng thử lại.'
+      );
+      return;
     }
+
+    if (this.closed) return;
 
     if (!roomData || roomData.status !== 'open') {
       this.callbacks.onMessage({
@@ -1108,310 +1150,47 @@ export class FirebaseRtcSession {
     this.roomCode = roomCode;
     this.guestHostUid = hostUid;
     this.guestUid = user.uid;
-    this.guestPendingQueue = [msg];
+    this.guestPendingQueue = [msg, ...this.guestPendingQueue];
 
     const peerId = generatePeerId();
     this.guestPeerId = peerId;
     const peerRef = doc(db, 'rooms', roomCode, 'peers', peerId);
     const peerPath = `rooms/${roomCode}/peers/${peerId}`;
 
-    let offerSdp = FALLBACK_OFFER_SDP;
-    const guestIce: string[] = [];
-    let offerCreatedInFirestore = false;
-    let appliedHostIceCount = 0;
-    let remoteSet = false;
-    let webrtcFailedEarly = false;
-
-    let pc: RTCPeerConnection | null = null;
-    let channel: RTCDataChannel | null = null;
-
-    const triggerRelayFallback = () => {
-      if (this.closed || this.guestRelayActive || this.guestRelaySwitching) {
-        return;
-      }
-      if (channel && channel.readyState === 'open') {
-        return;
-      }
-      void this.switchGuestToRelay();
-    };
-
-    try {
-      pc = new RTCPeerConnection({ iceServers: RTC_ICE_SERVERS });
-      this.guestPc = pc;
-
-      channel = pc.createDataChannel('game', { ordered: true });
-      this.guestChannel = channel;
-
-      channel.onopen = () => {
-        if (this.guestHandshakeTimer !== null) {
-          window.clearTimeout(this.guestHandshakeTimer);
-          this.guestHandshakeTimer = null;
-        }
-        if (this.closed || this.guestRelayActive || this.guestRelaySwitching) {
-          return;
-        }
-        while (this.guestPendingQueue.length > 0) {
-          const next = this.guestPendingQueue.shift()!;
-          channel?.send(JSON.stringify(next));
-        }
-      };
-
-      channel.onmessage = (event) => {
-        if (this.closed || this.guestRelayActive) return;
-        try {
-          const parsed = JSON.parse(String(event.data)) as ServerToClientMessage;
-          this.callbacks.onMessage(parsed);
-        } catch {
-          // Ignore malformed payload
-        }
-      };
-
-      channel.onclose = () => {
-        if (this.guestHandshakeTimer !== null) {
-          window.clearTimeout(this.guestHandshakeTimer);
-          this.guestHandshakeTimer = null;
-        }
-        if (this.guestRelayActive || this.guestRelaySwitching || this.closed) {
-          return;
-        }
-        this.close(false);
-        this.callbacks.onClose();
-      };
-
-      pc.onicecandidate = (event) => {
-        if (
-          !event.candidate ||
-          this.guestRelayActive ||
-          this.guestRelaySwitching ||
-          guestIce.length >= MAX_ICE_CANDIDATES
-        ) {
-          return;
-        }
-        const serialized = serializeCandidate(event.candidate);
-        if (!serialized) return;
-        guestIce.push(serialized);
-        if (offerCreatedInFirestore && !this.closed) {
-          void updateDoc(peerRef, {
-            guestIce: guestIce.slice(0, MAX_ICE_CANDIDATES),
-            updatedAt: serverTimestamp(),
-          }).catch(() => {
-            // Best-effort late ICE trickle
-          });
-        }
-      };
-
-      pc.oniceconnectionstatechange = () => {
-        if (
-          pc &&
-          (pc.iceConnectionState === 'failed' ||
-            pc.iceConnectionState === 'disconnected')
-        ) {
-          if (pc.iceConnectionState === 'failed') {
-            triggerRelayFallback();
-          }
-        }
-      };
-
-      pc.onconnectionstatechange = () => {
-        if (pc && pc.connectionState === 'failed') {
-          triggerRelayFallback();
-        }
-      };
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await this.waitForIceBatch(pc, 750);
-
-      if (this.closed) {
-        return;
-      }
-
-      const candidateSdp = (pc.localDescription?.sdp ?? '').slice(0, 12000);
-      if (candidateSdp.length >= 10) {
-        offerSdp = candidateSdp;
-      } else {
-        webrtcFailedEarly = true;
-      }
-    } catch {
-      webrtcFailedEarly = true;
-    }
-
     try {
       await setDoc(peerRef, {
         roomCode,
         guestUid: user.uid,
         hostUid,
-        status: 'offering',
-        offerSdp,
+        status: 'relay',
+        offerSdp: DIRECT_RELAY_OFFER_SDP,
         answerSdp: '',
-        guestIce: guestIce.slice(0, MAX_ICE_CANDIDATES),
+        guestIce: [],
         hostIce: [],
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-      offerCreatedInFirestore = true;
     } catch (err) {
-      if (!this.closed) {
-        handleFirestoreError(err, OperationType.CREATE, peerPath);
-      }
-      return;
-    }
-
-    if (this.closed) return;
-
-    this.guestPeerUnsub = onSnapshot(
-      peerRef,
-      async (snap) => {
-        if (this.closed || !snap.exists()) return;
-        const data = snap.data();
-        if (data.status === 'closed') {
-          if (this.guestHandshakeTimer !== null) {
-            window.clearTimeout(this.guestHandshakeTimer);
-            this.guestHandshakeTimer = null;
-          }
-          this.close(false);
-          this.callbacks.onClose();
-          return;
-        }
-        if (
-          this.guestRelayActive ||
-          this.guestRelaySwitching ||
-          data.status === 'relay' ||
-          !pc
-        ) {
-          return;
-        }
-        if (
-          !remoteSet &&
-          data.status === 'answered' &&
-          typeof data.answerSdp === 'string' &&
-          data.answerSdp.length >= 10
-        ) {
-          remoteSet = true;
-          try {
-            await pc.setRemoteDescription({
-              type: 'answer',
-              sdp: data.answerSdp,
-            });
-          } catch {
-            triggerRelayFallback();
-            return;
-          }
-        }
-        if (remoteSet && Array.isArray(data.hostIce)) {
-          for (
-            let i = appliedHostIceCount;
-            i < data.hostIce.length && i < MAX_ICE_CANDIDATES;
-            i++
-          ) {
-            appliedHostIceCount = i + 1;
-            const parsed = parseCandidate(data.hostIce[i]);
-            if (parsed) {
-              try {
-                await pc.addIceCandidate(parsed);
-              } catch {
-                // Ignore late candidate error
-              }
-            }
-          }
-        }
-      },
-      (error) => {
-        if (this.guestHandshakeTimer !== null) {
-          window.clearTimeout(this.guestHandshakeTimer);
-          this.guestHandshakeTimer = null;
-        }
-        if (!this.closed) {
-          handleFirestoreError(error, OperationType.GET, peerPath);
-        }
-      }
-    );
-
-    if (webrtcFailedEarly) {
-      triggerRelayFallback();
-      return;
-    }
-
-    if (channel && channel.readyState === 'open') {
-      return;
-    }
-
-    this.guestHandshakeTimer = window.setTimeout(() => {
-      this.guestHandshakeTimer = null;
-      triggerRelayFallback();
-    }, P2P_HANDSHAKE_TIMEOUT_MS);
-  }
-
-  private async switchGuestToRelay(): Promise<void> {
-    if (
-      this.closed ||
-      this.guestRelayActive ||
-      this.guestRelaySwitching ||
-      !this.roomCode ||
-      !this.guestPeerId ||
-      !this.guestHostUid ||
-      !this.guestUid
-    ) {
-      return;
-    }
-
-    this.guestRelaySwitching = true;
-    if (this.guestHandshakeTimer !== null) {
-      window.clearTimeout(this.guestHandshakeTimer);
-      this.guestHandshakeTimer = null;
-    }
-
-    // Tear down WebRTC resources silently before enabling relay
-    const prevChannel = this.guestChannel;
-    const prevPc = this.guestPc;
-    this.guestChannel = null;
-    this.guestPc = null;
-    if (prevChannel) {
-      prevChannel.onopen = null;
-      prevChannel.onmessage = null;
-      prevChannel.onclose = null;
-      try {
-        prevChannel.close();
-      } catch {
-        // Ignore close error
-      }
-    }
-    if (prevPc) {
-      prevPc.onicecandidate = null;
-      prevPc.oniceconnectionstatechange = null;
-      prevPc.onconnectionstatechange = null;
-      try {
-        prevPc.close();
-      } catch {
-        // Ignore close error
-      }
-    }
-
-    const roomCode = this.roomCode;
-    const peerId = this.guestPeerId;
-    const peerPath = `rooms/${roomCode}/peers/${peerId}`;
-    const peerRef = doc(db, 'rooms', roomCode, 'peers', peerId);
-
-    try {
-      await updateDoc(peerRef, {
-        status: 'relay',
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      this.guestRelaySwitching = false;
-      if (!this.closed) {
-        handleFirestoreError(err, OperationType.UPDATE, peerPath);
-      }
+      this.reportGuestFatalFirestoreError(
+        err,
+        OperationType.CREATE,
+        peerPath,
+        'Không thể khởi tạo kết nối tới phòng. Vui lòng kiểm tra mã phòng và thử lại.'
+      );
       return;
     }
 
     if (this.closed) {
-      this.guestRelaySwitching = false;
+      void updateDoc(peerRef, {
+        status: 'closed',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {
+        // Ignore cleanup errors
+      });
       return;
     }
 
     this.guestRelayActive = true;
-    this.guestRelaySwitching = false;
 
     const toGuestPath = `rooms/${roomCode}/peers/${peerId}/channels/toGuest`;
     const toGuestRef = doc(
@@ -1435,6 +1214,42 @@ export class FirebaseRtcSession {
         this.close(true);
       }
     }, RELAY_JOIN_TIMEOUT_MS);
+
+    this.guestPeerUnsub = onSnapshot(
+      peerRef,
+      (snap) => {
+        if (this.closed) return;
+        const status = snap.exists() ? snap.data()?.status : 'closed';
+        if (status === 'closed') {
+          if (this.guestRelayJoinTimer !== null) {
+            window.clearTimeout(this.guestRelayJoinTimer);
+            this.guestRelayJoinTimer = null;
+          }
+          if (this.guestRelayLastHostEid === 0) {
+            this.callbacks.onMessage({
+              type: 'room:error',
+              message: 'Phòng đã đóng hoặc chủ phòng đã ngắt kết nối.',
+            });
+            this.close(true);
+          } else {
+            this.close(false);
+            this.callbacks.onClose();
+          }
+        }
+      },
+      (error) => {
+        if (this.guestRelayJoinTimer !== null) {
+          window.clearTimeout(this.guestRelayJoinTimer);
+          this.guestRelayJoinTimer = null;
+        }
+        this.reportGuestFatalFirestoreError(
+          error,
+          OperationType.GET,
+          peerPath,
+          'Kết nối tới phòng bị gián đoạn. Vui lòng thử lại.'
+        );
+      }
+    );
 
     this.guestToGuestUnsub = onSnapshot(
       toGuestRef,
@@ -1468,15 +1283,22 @@ export class FirebaseRtcSession {
           window.clearTimeout(this.guestRelayJoinTimer);
           this.guestRelayJoinTimer = null;
         }
-        if (!this.closed) {
-          handleFirestoreError(error, OperationType.GET, toGuestPath);
-        }
+        this.reportGuestFatalFirestoreError(
+          error,
+          OperationType.GET,
+          toGuestPath,
+          'Không thể nhận dữ liệu đồng bộ từ chủ phòng. Vui lòng thử lại.'
+        );
       }
     );
 
     while (this.guestPendingQueue.length > 0) {
       const next = this.guestPendingQueue.shift()!;
       this.enqueueGuestRelayMessage(next);
+    }
+    if (this.guestRelayFlushTimer !== null) {
+      window.clearTimeout(this.guestRelayFlushTimer);
+      this.guestRelayFlushTimer = null;
     }
     void this.flushGuestRelay();
   }
@@ -1611,19 +1433,28 @@ export class FirebaseRtcSession {
           const roomSnap = await getDoc(doc(db, 'rooms', this.roomCode));
           const roomStatus = roomSnap.exists() ? roomSnap.data()?.status : 'closed';
           if (roomStatus !== 'open') {
-            this.close(false);
-            this.callbacks.onClose();
+            if (this.guestRelayLastHostEid === 0) {
+              this.callbacks.onMessage({
+                type: 'room:error',
+                message: `Phòng "${this.roomCode}" đã đóng hoặc không tồn tại.`,
+              });
+              this.close(true);
+            } else {
+              this.close(false);
+              this.callbacks.onClose();
+            }
             return;
           }
         } catch {
           // Fall through to structured error handler
         }
-        handleFirestoreError(
+        this.reportGuestFatalFirestoreError(
           err,
           this.guestRelayChannelCreated
             ? OperationType.UPDATE
             : OperationType.CREATE,
-          toHostPath
+          toHostPath,
+          'Không thể gửi dữ liệu tới chủ phòng. Vui lòng kiểm tra kết nối và thử lại.'
         );
       }
     } finally {
@@ -1689,11 +1520,6 @@ export class FirebaseRtcSession {
     this.guestRelayRecentEvents.length = 0;
     this.guestRelayPendingSync = null;
 
-    if (this.guestHandshakeTimer !== null) {
-      window.clearTimeout(this.guestHandshakeTimer);
-      this.guestHandshakeTimer = null;
-    }
-
     if (this.guestRelayJoinTimer !== null) {
       window.clearTimeout(this.guestRelayJoinTimer);
       this.guestRelayJoinTimer = null;
@@ -1738,26 +1564,6 @@ export class FirebaseRtcSession {
         void this.closeRoomDoc(this.roomCode);
       }
     } else if (this.role === 'guest') {
-      if (this.guestChannel) {
-        this.guestChannel.onopen = null;
-        this.guestChannel.onmessage = null;
-        this.guestChannel.onclose = null;
-        try {
-          this.guestChannel.close();
-        } catch {
-          // Ignore close error
-        }
-      }
-      if (this.guestPc) {
-        this.guestPc.onicecandidate = null;
-        this.guestPc.oniceconnectionstatechange = null;
-        this.guestPc.onconnectionstatechange = null;
-        try {
-          this.guestPc.close();
-        } catch {
-          // Ignore close error
-        }
-      }
       if (this.roomCode && this.guestPeerId) {
         void updateDoc(doc(db, 'rooms', this.roomCode, 'peers', this.guestPeerId), {
           status: 'closed',
@@ -1770,10 +1576,7 @@ export class FirebaseRtcSession {
 
     this.roomManager = null;
     this.hostLoopSocket = null;
-    this.guestChannel = null;
-    this.guestPc = null;
     this.guestRelayActive = false;
-    this.guestRelaySwitching = false;
 
     if (!manual) {
       this.callbacks.onError('Mất kết nối tới phòng.');

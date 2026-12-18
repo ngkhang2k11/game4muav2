@@ -461,6 +461,7 @@ export class GameEngine {
 
   async createMultiplayerRoom(playerName: string): Promise<void> {
     const cleanName = this.savePlayerName(playerName);
+    this.mpClient.disconnect();
     this.mpStatus = 'connecting';
     this.mpError = null;
     this.emitHudSnapshot(true);
@@ -495,6 +496,7 @@ export class GameEngine {
       this.emitHudSnapshot(true);
       return;
     }
+    this.mpClient.disconnect();
     this.mpStatus = 'connecting';
     this.mpError = null;
     this.emitHudSnapshot(true);

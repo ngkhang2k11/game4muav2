@@ -210,7 +210,11 @@ export class MultiplayerClient {
       return Promise.resolve();
     }
     if (this.transport === 'firebase' && this.firebaseSession) {
-      return Promise.resolve();
+      if (!this.firebaseSession.isClosed()) {
+        return Promise.resolve();
+      }
+      this.firebaseSession = null;
+      this.transport = 'none';
     }
     if (this.connectPromise) {
       return this.connectPromise;
@@ -261,8 +265,12 @@ export class MultiplayerClient {
 
   send(msg: ClientToServerMessage): void {
     if (this.transport === 'firebase' && this.firebaseSession) {
-      void this.dispatchFirebaseMessage(this.firebaseSession, msg);
-      return;
+      if (!this.firebaseSession.isClosed()) {
+        void this.dispatchFirebaseMessage(this.firebaseSession, msg);
+        return;
+      }
+      this.firebaseSession = null;
+      this.transport = 'none';
     }
 
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
